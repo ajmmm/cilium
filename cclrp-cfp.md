@@ -1,3 +1,5 @@
+<!-- This file was not reviewed by a human before submission -->
+
 # CFP-44138: Cilium Clusterwide Local Redirect Policy
 
 **SIG:** SIG-LB
@@ -337,7 +339,7 @@ The CCLRP controller should reject a policy that has:
 * a `serviceMatcher` that resolves to an unsupported Service
 * a selector or mapping that cannot produce a valid local redirect frontend
 
-If the referenced Service does not currently exist or cannot yet be resolved, the policy should remain inactive and report an observable reconciliation condition until the dependency becomes available.
+If the referenced Service does not currently exist or cannot yet be resolved, the policy should remain inactive. Agents unable to resolve it should report a node-local reconciliation error until the dependency becomes available.
 
 Policies that attempt to claim the same concrete frontend must have deterministic behaviour. The initial implementation should allow only one active owner for a frontend within the same policy type and should report conflicts as errors.
 
@@ -432,7 +434,17 @@ The implementation should keep the following boundaries clear:
 
 The internal tables, Go structures, and controller decomposition may evolve during implementation. They should not become additional user-facing API commitments in this CFP.
 
-The implementation should include CCLRP status conditions for accepted, rejected, partially resolved, and backend-unavailable states, including the concrete frontends and node-local backends produced by a policy. The status model may evolve during `v2alpha1`, but must be stable before promotion to `v2`.
+#### Status contract
+
+Kubernetes API admission is the acceptance boundary for CCLRP. Invalid object shape and constraints expressible in the CRD schema should be rejected by the API server. The API should not repeat successful admission with an operator-owned `Accepted=True` condition. If future CCLRP semantics require validation that cannot be expressed in the schema, the design should define that validation and its reporting separately.
+
+Reconciliation failures are node-local. Agents should retain those failures in their local state and expose them through per-node Cilium agent diagnostics. They should not write directly to a shared CCLRP status field: a policy that fails on many nodes could create a burst of concurrent writes to one object. The current design does not define a reporting path for aggregating those failures into Kubernetes status.
+
+CCLRP should not expose a cluster-wide `Ready` condition unless a mechanism can establish that all relevant nodes have reconciled the current generation. The absence of a reported local error is not proof that every node is ready. Exact frontend and backend mappings remain available through per-node diagnostics rather than an unbounded list in policy status.
+
+If cluster-wide visibility of node-local errors is required, a separate reporting and aggregation design must identify the source of per-node reports, define generation and stale-report handling, and evaluate write volume under node churn and large-cluster failure scenarios before that behavior becomes part of the API contract.
+
+The status model may evolve during `v2alpha1`, but must be stable before promotion to `v2`.
 
 A prototype implementation should be used to validate the API and reconciliation behaviour with tests covering address matching, Service matching, namespace-restricted selectors, explicit port translation, invalid configuration, backend churn, and nodes without local backends preserving the original frontend behaviour.
 
