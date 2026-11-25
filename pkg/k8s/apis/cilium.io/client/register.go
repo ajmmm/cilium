@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -111,6 +112,9 @@ const (
 
 	// CQPCRDName is the full name of the CiliumQoSPolicy CRD.
 	CQPCRDName = k8sconstv2alpha1.CQPKindDefinition + "/" + k8sconstv2alpha1.CustomResourceDefinitionVersion
+
+	// CCLRPCRDName is the full name of the CCLRP CRD.
+	CCLRPCRDName = k8sconstv2alpha1.CCLRPKindDefinition + "/" + k8sconstv2alpha1.CustomResourceDefinitionVersion
 )
 
 type CRDList struct {
@@ -237,6 +241,10 @@ func CustomResourceDefinitionList() map[string]*CRDList {
 			Name:     CQPCRDName,
 			FullName: k8sconstv2alpha1.CQPName,
 		},
+		synced.CRDResourceName(k8sconstv2alpha1.CCLRPName): {
+			Name:     CCLRPCRDName,
+			FullName: k8sconstv2alpha1.CCLRPName,
+		},
 	}
 }
 
@@ -354,6 +362,9 @@ var (
 	//go:embed crds/v2alpha1/ciliumnetworkdriverclusterconfigs.yaml
 	crdsv2Alpha1CiliumNetworkDriverClusterConfigs []byte
 
+	//go:embed crds/v2alpha1/ciliumclusterwidelocalredirectpolicies.yaml
+	crdsv2Alpha1CiliumClusterwideLocalRedirectPolicies []byte
+
 	//go:embed crds/v2alpha1/ciliumnetworkdrivernodeconfigs.yaml
 	crdsv2Alpha1CiliumNetworkDriverNodeConfigs []byte
 
@@ -442,6 +453,8 @@ func GetPregeneratedCRD(logger *slog.Logger, crdName string) apiextensionsv1.Cus
 		crdBytes = crdsv2Alpha1CiliumQoSClasses
 	case CQPCRDName:
 		crdBytes = crdsv2Alpha1CiliumQoSPolicies
+	case CCLRPCRDName:
+		crdBytes = crdsv2Alpha1CiliumClusterwideLocalRedirectPolicies
 	default:
 		logging.Fatal(logger, "Pregenerated CRD does not exist", logfields.CRDName, crdName)
 	}

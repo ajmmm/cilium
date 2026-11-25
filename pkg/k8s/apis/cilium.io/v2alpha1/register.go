@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -106,6 +107,11 @@ const (
 	CQPPluralName     = "ciliumqospolicies"
 	CQPKindDefinition = "CiliumQoSPolicy"
 	CQPName           = CQPPluralName + "." + CustomResourceDefinitionGroup
+
+	// CiliumClusterwideLocalRedirectPolicy (CCLRP)
+	CCLRPPluralName     = "ciliumclusterwidelocalredirectpolicies"
+	CCLRPKindDefinition = "CiliumClusterwideLocalRedirectPolicy"
+	CCLRPName           = CCLRPPluralName + "." + CustomResourceDefinitionGroup
 )
 
 // SchemeGroupVersion is group version used to register these objects
@@ -183,6 +189,10 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&CiliumQoSClassList{},
 		&CiliumQoSPolicy{},
 		&CiliumQoSPolicyList{},
+
+		// CiliumClusterwideLocalRedirectPolicy
+		&CiliumClusterwideLocalRedirectPolicy{},
+		&CiliumClusterwideLocalRedirectPolicyList{},
 	)
 
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
