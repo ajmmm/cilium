@@ -1,3 +1,4 @@
+{{/* This file was not reviewed by a human before submission */}}
 {{- $readSecretsOnlyFromSecretsNamespace := eq (include "readSecretsOnlyFromSecretsNamespace" .) "true" -}}
 
 {{- if and .Values.preflight.enabled .Values.rbac.create }}
@@ -87,6 +88,7 @@ rules:
   - ciliumbgppeerconfigs
   - ciliumclusterwideenvoyconfigs
   - ciliumclusterwidenetworkpolicies
+  - ciliumclusterwidelocalredirectpolicies
   - ciliumegressgatewaypolicies
   - ciliumendpoints
   - ciliumendpointslices
