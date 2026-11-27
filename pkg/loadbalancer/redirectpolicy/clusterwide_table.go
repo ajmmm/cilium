@@ -7,6 +7,7 @@ package redirectpolicy
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 
 	"github.com/cilium/statedb"
@@ -63,12 +64,12 @@ type ClusterwideLocalRedirectPolicyState struct {
 }
 
 type ClusterwideLocalRedirectPolicyPortState struct {
-	Port                 uint16
-	TargetPort           uint16
-	Protocol             lb.L4Type
-	Backends             []lb.L3n4Addr
-	MatchedFrontendCount int
-	Error                string
+	Port       uint16
+	TargetPort uint16
+	Protocol   lb.L4Type
+	Frontends  []lb.L3n4Addr
+	Backends   []lb.L3n4Addr
+	Error      string
 }
 
 func (state *ClusterwideLocalRedirectPolicyState) TableHeader() []string {
@@ -85,13 +86,46 @@ func (state *ClusterwideLocalRedirectPolicyState) TableRow() []string {
 	}
 	mappings := make([]string, len(state.Mappings))
 	for i, mapping := range state.Mappings {
-		backendAddresses := make([]string, len(mapping.Backends))
-		for j, backend := range mapping.Backends {
-			backendAddresses[j] = backend.StringWithProtocol()
+		frontendsByFamily := map[string][]lb.L3n4Addr{}
+		for _, frontend := range mapping.Frontends {
+			family := "IPv6"
+			if !frontend.Addr().Is6() {
+				family = "IPv4"
+			}
+			frontendsByFamily[family] = append(frontendsByFamily[family], frontend)
 		}
-		mappings[i] = fmt.Sprintf("%d->%d/%s backends=[%s] frontends=%d error=%s",
-			mapping.Port, mapping.TargetPort, mapping.Protocol,
-			strings.Join(backendAddresses, ", "), mapping.MatchedFrontendCount, mapping.Error)
+		families := make([]string, 0, len(frontendsByFamily))
+		for family := range frontendsByFamily {
+			families = append(families, family)
+		}
+		sort.Strings(families)
+		if len(families) == 0 {
+			family := "unknown-family"
+			if len(mapping.Backends) > 0 {
+				family = "IPv6"
+				if !mapping.Backends[0].Addr().Is6() {
+					family = "IPv4"
+				}
+			}
+			backendAddresses := formatCCLRPAddresses(mapping.Backends)
+			mappings[i] = fmt.Sprintf("%d->%d/%s %s frontends=[] eligible-backends=[%s] error=%s",
+				mapping.Port, mapping.TargetPort, mapping.Protocol, family, strings.Join(backendAddresses, ", "), mapping.Error)
+			continue
+		}
+		familyMappings := make([]string, 0, len(families))
+		for _, family := range families {
+			frontends := frontendsByFamily[family]
+			var backends []lb.L3n4Addr
+			for _, backend := range mapping.Backends {
+				if backend.Addr().Is6() == (family == "IPv6") {
+					backends = append(backends, backend)
+				}
+			}
+			familyMappings = append(familyMappings, fmt.Sprintf("%s frontends=[%s] backends=[%s]",
+				family, strings.Join(formatCCLRPAddresses(frontends), ", "), strings.Join(formatCCLRPAddresses(backends), ", ")))
+		}
+		mappings[i] = fmt.Sprintf("%d->%d/%s %s error=%s",
+			mapping.Port, mapping.TargetPort, mapping.Protocol, strings.Join(familyMappings, "; "), mapping.Error)
 	}
 	return []string{
 		state.Name,
@@ -100,6 +134,14 @@ func (state *ClusterwideLocalRedirectPolicyState) TableRow() []string {
 		strings.Join(mappings, "; "),
 		state.Error,
 	}
+}
+
+func formatCCLRPAddresses(addresses []lb.L3n4Addr) []string {
+	formatted := make([]string, len(addresses))
+	for i, address := range addresses {
+		formatted[i] = address.StringWithProtocol()
+	}
+	return formatted
 }
 
 var (

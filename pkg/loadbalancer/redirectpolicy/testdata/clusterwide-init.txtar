@@ -1,0 +1,62 @@
+# This file was not reviewed by a human before submission
+
+hive start
+
+# The controller must publish compiled state without waiting on its own
+# load-balancer frontend initializer.
+k8s/add cclrp-address.yaml cclrp-service.yaml
+db/cmp clusterwide-lrps table-clusterwidelrps.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
+
+# The debug API representation must expose the same compiled policy state.
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp.expected
+
+# ---
+
+-- cclrp-address.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: cclrp-address
+spec:
+  addressMatcher:
+    ip: 169.254.100.10
+  backendNamespace: cclrp-test
+  localEndpointSelector:
+    matchLabels:
+      app: cclrp-backend
+  ports:
+    - port: 18080
+      targetPort: 80
+      protocol: TCP
+
+-- table-clusterwidelrps.table --
+Name            BackendNamespace   Matcher                        Ports           Selector
+cclrp-address   cclrp-test         address=169.254.100.10         18080->80/TCP   &LabelSelector{MatchLabels:map[string]string{k8s:app: cclrp-backend,},MatchExpressions:[]LabelSelectorRequirement{},}
+cclrp-service   cclrp-test         service=cclrp-test/cclrp-web   80->80/TCP      &LabelSelector{MatchLabels:map[string]string{k8s:app: cclrp-backend,},MatchExpressions:[]LabelSelectorRequirement{},}
+-- table-clusterwidelrpstate.table --
+Name            BackendNamespace   Matcher                        Mappings
+cclrp-address   cclrp-test         address=169.254.100.10         18080->80/TCP IPv4 frontends=[169.254.100.10:18080/TCP] backends=[] error=
+cclrp-service   cclrp-test         service=cclrp-test/cclrp-web   80->80/TCP unknown-family frontends=[] eligible-backends=[] error=service cclrp-test/cclrp-web not found
+-- cclrp.expected --
+Policy         Matcher                       Backend Namespace  Port Mapping         Frontend                        Backends       Error
+cclrp-address  address=169.254.100.10        cclrp-test         18080/TCP -> 80/TCP  169.254.100.10:18080/TCP        (no backends)
+cclrp-service  service=cclrp-test/cclrp-web  cclrp-test         80/TCP -> 80/TCP     (no frontends, unknown-family)  (no backends)  service cclrp-test/cclrp-web not found
+-- cclrp-service.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: cclrp-service
+spec:
+  serviceMatcher:
+    namespace: cclrp-test
+    serviceName: cclrp-web
+  backendNamespace: cclrp-test
+  localEndpointSelector:
+    matchLabels:
+      app: cclrp-backend
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP
