@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+	ciliumv2alpha1 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
 	k8sSynced "github.com/cilium/cilium/pkg/k8s/synced"
 )
 
@@ -25,6 +27,7 @@ func TestLRPCRDSyncResourceNames(t *testing.T) {
 		require.Equal(t,
 			[]k8sSynced.CRDSyncResourceName{
 				k8sSynced.CRDSyncResourceName(k8sSynced.CRDResourceName(ciliumv2.CLRPName)),
+				k8sSynced.CRDSyncResourceName(k8sSynced.CRDResourceName(ciliumv2alpha1.CCLRPName)),
 			},
 			out.Names,
 		)
