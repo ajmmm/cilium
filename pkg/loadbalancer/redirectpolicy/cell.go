@@ -48,6 +48,8 @@ var Cell = cell.Module(
 
 		// Provide the 'lrp/list' command for inspecting the LRP REST API model.
 		newLRPListCommand,
+		// Provide the 'lrp/clusterwide-list' command for inspecting compiled CCLRP state.
+		newClusterwideLRPListCommand,
 	),
 
 	cell.ProvidePrivate(
