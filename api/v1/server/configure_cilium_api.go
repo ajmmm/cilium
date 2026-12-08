@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -185,6 +186,11 @@ func configureAPI(logger *slog.Logger, api *restapi.CiliumAPIAPI) http.Handler {
 	if api.ServiceGetLrpHandler == nil {
 		api.ServiceGetLrpHandler = service.GetLrpHandlerFunc(func(params service.GetLrpParams) middleware.Responder {
 			return middleware.NotImplemented("operation service.GetLrp has not yet been implemented")
+		})
+	}
+	if api.ServiceGetClusterwideLRPHandler == nil {
+		api.ServiceGetClusterwideLRPHandler = service.GetClusterwideLRPHandlerFunc(func(params service.GetClusterwideLRPParams) middleware.Responder {
+			return middleware.NotImplemented("operation service.GetClusterwideLRP has not yet been implemented")
 		})
 	}
 	if api.DaemonGetMapHandler == nil {
