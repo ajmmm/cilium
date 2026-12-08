@@ -8,6 +8,10 @@ k8s/add cclrp-address.yaml cclrp-service.yaml
 db/cmp clusterwide-lrps table-clusterwidelrps.table
 db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
 
+# The debug API representation must expose the same compiled policy state.
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp.expected
+
 # ---
 
 -- cclrp-address.yaml --
