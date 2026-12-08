@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -8,6 +9,7 @@ import (
 
 	"github.com/cilium/statedb"
 	"github.com/go-openapi/runtime/middleware"
+	"github.com/go-openapi/swag"
 
 	"github.com/cilium/cilium/api/v1/models"
 	"github.com/cilium/cilium/api/v1/server/restapi/service"
@@ -23,8 +25,67 @@ type getLrpHandler struct {
 	pods      statedb.Table[k8sTables.LocalPod]
 }
 
+type getClusterwideLRPHandler struct {
+	db     *statedb.DB
+	states statedb.Table[*ClusterwideLocalRedirectPolicyState]
+}
+
 func (h *getLrpHandler) Handle(params service.GetLrpParams) middleware.Responder {
 	return service.NewGetLrpOK().WithPayload(getLRPs(h.db.ReadTxn(), h.lrps, h.frontends, h.pods))
+}
+
+func (h *getClusterwideLRPHandler) Handle(params service.GetClusterwideLRPParams) middleware.Responder {
+	return service.NewGetClusterwideLRPOK().WithPayload(getClusterwideLRPStates(h.db.ReadTxn(), h.states))
+}
+
+func getClusterwideLRPStates(txn statedb.ReadTxn, states statedb.Table[*ClusterwideLocalRedirectPolicyState]) []*models.ClusterwideLRPState {
+	result := make([]*models.ClusterwideLRPState, 0, states.NumObjects(txn))
+	for state := range states.All(txn) {
+		matcher := ""
+		switch {
+		case state.AddressMatcher != nil:
+			matcher = "address=" + state.AddressMatcher.String()
+		case state.ServiceMatcher != nil:
+			matcher = "service=" + state.ServiceMatcher.String()
+		}
+
+		model := &models.ClusterwideLRPState{
+			Name:             swag.String(state.Name),
+			UID:              swag.String(string(state.UID)),
+			Generation:       swag.Int64(state.Generation),
+			BackendNamespace: swag.String(state.BackendNamespace),
+			Matcher:          swag.String(matcher),
+			Mappings:         make([]*models.ClusterwideLRPMapping, 0, len(state.Mappings)),
+			Error:            state.Error,
+		}
+		for _, mapping := range state.Mappings {
+			mappingModel := &models.ClusterwideLRPMapping{
+				Port:       swag.Int32(int32(mapping.Port)),
+				TargetPort: swag.Int32(int32(mapping.TargetPort)),
+				Protocol:   swag.String(string(mapping.Protocol)),
+				Frontends:  make([]*models.ClusterwideLRPAddress, 0, len(mapping.Frontends)),
+				Backends:   make([]*models.ClusterwideLRPAddress, 0, len(mapping.Backends)),
+				Error:      mapping.Error,
+			}
+			for _, frontend := range mapping.Frontends {
+				mappingModel.Frontends = append(mappingModel.Frontends, clusterwideLRPAddressModel(frontend))
+			}
+			for _, backend := range mapping.Backends {
+				mappingModel.Backends = append(mappingModel.Backends, clusterwideLRPAddressModel(backend))
+			}
+			model.Mappings = append(model.Mappings, mappingModel)
+		}
+		result = append(result, model)
+	}
+	return result
+}
+
+func clusterwideLRPAddressModel(address lb.L3n4Addr) *models.ClusterwideLRPAddress {
+	return &models.ClusterwideLRPAddress{
+		IP:       swag.String(address.Addr().String()),
+		Port:     swag.Int32(int32(address.Port())),
+		Protocol: swag.String(string(address.Protocol())),
+	}
 }
 
 func getLRPs(txn statedb.ReadTxn, lrps statedb.Table[*LocalRedirectPolicy], frontends statedb.Table[*lb.Frontend], pods statedb.Table[k8sTables.LocalPod]) []*models.LRPSpec {
