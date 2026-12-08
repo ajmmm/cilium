@@ -80,7 +80,7 @@ var Cell = cell.Module(
 
 	metrics.Metric(newControllerMetrics),
 
-	cell.Provide(lrpAPI),
+	cell.Provide(lrpAPI, clusterwideLRPAPI),
 )
 
 // lrpCRDSyncResourceNames makes the agent wait for the CiliumLocalRedirectPolicy
@@ -106,6 +106,16 @@ func lrpAPI(
 		lrps:      lrps,
 		frontends: frontends,
 		pods:      pods,
+	}
+}
+
+func clusterwideLRPAPI(
+	db *statedb.DB,
+	states statedb.Table[*ClusterwideLocalRedirectPolicyState],
+) service.GetClusterwideLRPHandler {
+	return &getClusterwideLRPHandler{
+		db:     db,
+		states: states,
 	}
 }
 
