@@ -7,10 +7,13 @@ package redirectpolicy_test
 import (
 	"context"
 	"flag"
+	"fmt"
 	"iter"
 	"log/slog"
 	"maps"
 	"net/netip"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/cilium/hive/cell"
@@ -27,6 +30,7 @@ import (
 	"github.com/cilium/cilium/pkg/datapath/tables"
 	envoyCfg "github.com/cilium/cilium/pkg/envoy/config"
 	"github.com/cilium/cilium/pkg/hive"
+	healthTypes "github.com/cilium/cilium/pkg/hive/health/types"
 	k8sClient "github.com/cilium/cilium/pkg/k8s/client/testutils"
 	k8sTables "github.com/cilium/cilium/pkg/k8s/tables"
 	k8sTestutils "github.com/cilium/cilium/pkg/k8s/testutils"
@@ -70,6 +74,8 @@ func TestScript(t *testing.T) {
 		ctx,
 		func(t testing.TB, args []string) *script.Engine {
 			log := hivetest.Logger(t, opts...)
+			var db *statedb.DB
+			var healthStatuses statedb.Table[healthTypes.Status]
 			h := hive.New(
 				k8sClient.FakeClientCell(),
 				daemonk8s.ResourcesCell,
@@ -77,6 +83,9 @@ func TestScript(t *testing.T) {
 				k8sTables.TablesCell,
 				metrics.Cell,
 				registry.Cell,
+				cell.Invoke(func(database *statedb.DB, statuses statedb.Table[healthTypes.Status]) {
+					db, healthStatuses = database, statuses
+				}),
 
 				lbipamconfig.Cell,
 				nodeipamconfig.Cell,
@@ -126,6 +135,28 @@ func TestScript(t *testing.T) {
 			cmds, err := h.ScriptCommands(log)
 			require.NoError(t, err, "ScriptCommands")
 			maps.Insert(cmds, maps.All(script.DefaultCmds()))
+			cmds["cclrp/health-cmp"] = script.Command(
+				script.CmdUsage{Summary: "Compare CCLRP controller health", Args: "expected"},
+				func(s *script.State, args ...string) (script.WaitFunc, error) {
+					if len(args) != 1 {
+						return nil, fmt.Errorf("expected one file argument")
+					}
+					expected, err := os.ReadFile(s.Path(args[0]))
+					if err != nil {
+						return nil, err
+					}
+					for status := range healthStatuses.All(db.ReadTxn()) {
+						if strings.HasSuffix(status.ID.String(), ".job-clusterwide-lrp-controller") {
+							actual := fmt.Sprintf("%s\n%s\n", status.Level, status.Error)
+							if actual != string(expected) {
+								return nil, fmt.Errorf("health mismatch: got %q, want %q", actual, expected)
+							}
+							return nil, nil
+						}
+					}
+					return nil, fmt.Errorf("CCLRP controller health not found")
+				},
+			)
 			return &script.Engine{
 				Cmds:          cmds,
 				RetryInterval: 10 * time.Millisecond,

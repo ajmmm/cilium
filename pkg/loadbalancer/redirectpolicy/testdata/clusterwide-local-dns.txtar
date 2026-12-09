@@ -1,0 +1,465 @@
+# This file was not reviewed by a human before submission
+# Verify ServiceMatcher lifecycle across Service creation, CCLRP add/delete, and Service updates.
+
+hive start
+
+k8s/add kube-dns.yaml kube-dns-v4.yaml kube-dns-v6.yaml nodelocal-dns-local.yaml nodelocal-dns-remote.yaml
+
+db/cmp frontends table-frontends-initial.table
+db/cmp clusterwide-lrps table-clusterwidelrps-empty.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate-empty.table
+lb/maps-dump lbmaps-initial.actual
+* cmp lbmaps-initial.actual lbmaps-initial.expected
+lrp/clusterwide-list cclrp-initial.actual
+cmp cclrp-initial.actual cclrp-empty.expected
+
+# Adding the policy should redirect only DNS, leaving the metrics frontend unchanged.
+k8s/add dns-policy.yaml
+db/cmp clusterwide-lrps table-clusterwidelrps.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
+db/cmp frontends table-frontends-redirected.table
+lb/maps-dump lbmaps-redirected.actual
+* cmp lbmaps-redirected.actual lbmaps-redirected.expected
+lrp/clusterwide-list cclrp-redirected.actual
+cmp cclrp-redirected.actual cclrp.expected
+
+# A Service update that changes only the unmatched metrics port must preserve DNS redirects.
+k8s/update kube-dns-updated.yaml kube-dns-v4-updated.yaml kube-dns-v6-updated.yaml
+db/cmp frontends table-frontends-updated.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
+lb/maps-dump lbmaps-updated.actual
+* cmp lbmaps-updated.actual lbmaps-updated.expected
+lrp/clusterwide-list cclrp-updated.actual
+cmp cclrp-updated.actual cclrp.expected
+
+# Removing the policy restores the Service's original DNS backends.
+k8s/delete dns-policy.yaml
+db/cmp clusterwide-lrps table-clusterwidelrps-empty.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate-empty.table
+db/cmp frontends table-frontends-restored.table
+lb/maps-dump lbmaps-restored.actual
+* cmp lbmaps-restored.actual lbmaps-restored.expected
+lrp/clusterwide-list cclrp-deleted.actual
+cmp cclrp-deleted.actual cclrp-empty.expected
+
+-- kube-dns.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    k8s-app: kube-dns
+  name: kube-dns
+  namespace: kube-system
+spec:
+  clusterIP: 10.96.0.10
+  clusterIPs:
+  - 10.96.0.10
+  - fd00:10:96::10
+  ipFamilies:
+  - IPv4
+  - IPv6
+  ipFamilyPolicy: RequireDualStack
+  ports:
+  - name: dns-tcp
+    port: 53
+    protocol: TCP
+    targetPort: 53
+  - name: dns-udp
+    port: 53
+    protocol: UDP
+    targetPort: 53
+  - name: metrics
+    port: 9153
+    protocol: TCP
+    targetPort: 9153
+  selector:
+    k8s-app: kube-dns
+  type: ClusterIP
+
+-- kube-dns-updated.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    k8s-app: kube-dns
+  name: kube-dns
+  namespace: kube-system
+spec:
+  clusterIP: 10.96.0.10
+  clusterIPs:
+  - 10.96.0.10
+  - fd00:10:96::10
+  ipFamilies:
+  - IPv4
+  - IPv6
+  ipFamilyPolicy: RequireDualStack
+  ports:
+  - name: dns-tcp
+    port: 53
+    protocol: TCP
+    targetPort: 53
+  - name: dns-udp
+    port: 53
+    protocol: UDP
+    targetPort: 53
+  - name: metrics
+    port: 9153
+    protocol: TCP
+    targetPort: 9154
+  selector:
+    k8s-app: kube-dns
+  type: ClusterIP
+
+-- kube-dns-v4.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    k8s-app: kube-dns
+    kubernetes.io/service-name: kube-dns
+  name: kube-dns-v4
+  namespace: kube-system
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+- name: dns-udp
+  port: 53
+  protocol: UDP
+- name: metrics
+  port: 9153
+  protocol: TCP
+
+-- kube-dns-v6.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv6
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    k8s-app: kube-dns
+    kubernetes.io/service-name: kube-dns
+  name: kube-dns-v6
+  namespace: kube-system
+endpoints:
+- addresses:
+  - fd00:10:244::53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+- name: dns-udp
+  port: 53
+  protocol: UDP
+- name: metrics
+  port: 9153
+  protocol: TCP
+
+-- kube-dns-v4-updated.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    k8s-app: kube-dns
+    kubernetes.io/service-name: kube-dns
+  name: kube-dns-v4
+  namespace: kube-system
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+- name: dns-udp
+  port: 53
+  protocol: UDP
+- name: metrics
+  port: 9154
+  protocol: TCP
+
+-- kube-dns-v6-updated.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv6
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    k8s-app: kube-dns
+    kubernetes.io/service-name: kube-dns
+  name: kube-dns-v6
+  namespace: kube-system
+endpoints:
+- addresses:
+  - fd00:10:244::53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+- name: dns-udp
+  port: 53
+  protocol: UDP
+- name: metrics
+  port: 9154
+  protocol: TCP
+
+-- nodelocal-dns-local.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    k8s-app: node-local-dns
+  name: node-local-dns-local
+  namespace: kube-system
+spec:
+  nodeName: testnode
+  containers:
+  - name: node-cache
+    ports:
+    - containerPort: 53
+      protocol: TCP
+    - containerPort: 53
+      protocol: UDP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.53
+  podIPs:
+  - ip: 10.244.0.53
+  - ip: fd00:10:244::53
+
+-- nodelocal-dns-remote.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    k8s-app: node-local-dns
+  name: node-local-dns-remote
+  namespace: kube-system
+spec:
+  nodeName: testnode2
+  containers:
+  - name: node-cache
+    ports:
+    - containerPort: 53
+      protocol: TCP
+    - containerPort: 53
+      protocol: UDP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.1.53
+  podIPs:
+  - ip: 10.244.1.53
+  - ip: fd00:10:244::53
+
+-- dns-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: node-local-dns
+spec:
+  serviceMatcher:
+    namespace: kube-system
+    serviceName: kube-dns
+  backendNamespace: kube-system
+  localEndpointSelector:
+    matchLabels:
+      k8s-app: node-local-dns
+  ports:
+  - port: 53
+    targetPort: 53
+    protocol: TCP
+  - port: 53
+    targetPort: 53
+    protocol: UDP
+
+-- table-clusterwidelrps-empty.table --
+Name   BackendNamespace   Matcher   Ports   Selector
+-- table-clusterwidelrpstate-empty.table --
+Name   BackendNamespace   Matcher   Mappings   Error
+-- table-frontends-initial.table --
+Address                     Type        ServiceName            PortName   Backends                     RedirectTo   Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.1.53:53/TCP                                Done     0s
+10.96.0.10:53/UDP           ClusterIP   kube-system/kube-dns   dns-udp    10.244.1.53:53/UDP                                Done     0s
+10.96.0.10:9153/TCP         ClusterIP   kube-system/kube-dns   metrics    10.244.1.53:9153/TCP                              Done     0s
+[fd00:10:96::10]:53/TCP     ClusterIP   kube-system/kube-dns   dns-tcp    [fd00:10:244::53]:53/TCP                          Done     0s
+[fd00:10:96::10]:53/UDP     ClusterIP   kube-system/kube-dns   dns-udp    [fd00:10:244::53]:53/UDP                          Done     0s
+[fd00:10:96::10]:9153/TCP   ClusterIP   kube-system/kube-dns   metrics    [fd00:10:244::53]:9153/TCP                        Done     0s
+-- cclrp-empty.expected --
+Policy  Matcher  Backend Namespace  Port Mapping  Frontend  Backends  Error
+-- table-clusterwidelrps.table --
+Name             BackendNamespace   Matcher                        Ports                    Selector
+node-local-dns   kube-system        service=kube-system/kube-dns   53->53/TCP, 53->53/UDP   &LabelSelector{MatchLabels:map[string]string{k8s:k8s-app: node-local-dns,},MatchExpressions:[]LabelSelectorRequirement{},}
+-- table-clusterwidelrpstate.table --
+Name             BackendNamespace   Matcher                        Mappings                                                                                                                                                                                                                                                                                                                                                                 Error
+node-local-dns   kube-system        service=kube-system/kube-dns   53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[10.244.0.53:53/TCP] error=; 53->53/TCP IPv6 frontends=[[fd00:10:96::10]:53/TCP] backends=[[fd00:10:244::53]:53/TCP] error=; 53->53/UDP IPv4 frontends=[10.96.0.10:53/UDP] backends=[10.244.0.53:53/UDP] error=; 53->53/UDP IPv6 frontends=[[fd00:10:96::10]:53/UDP] backends=[[fd00:10:244::53]:53/UDP] error=
+-- table-frontends-redirected.table --
+Address                     Type        ServiceName            PortName   Backends                     RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.0.53:53/TCP           cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+10.96.0.10:53/UDP           ClusterIP   kube-system/kube-dns   dns-udp    10.244.0.53:53/UDP           cilium/cclrp-91b3f3266e0c7d07           Done     0s
+10.96.0.10:9153/TCP         ClusterIP   kube-system/kube-dns   metrics    10.244.1.53:9153/TCP                                                 Done     0s
+[fd00:10:96::10]:53/TCP     ClusterIP   kube-system/kube-dns   dns-tcp    [fd00:10:244::53]:53/TCP     cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+[fd00:10:96::10]:53/UDP     ClusterIP   kube-system/kube-dns   dns-udp    [fd00:10:244::53]:53/UDP     cilium/cclrp-91b3f3266e0c7d07           Done     0s
+[fd00:10:96::10]:9153/TCP   ClusterIP   kube-system/kube-dns   metrics    [fd00:10:244::53]:9153/TCP                                           Done     0s
+-- table-frontends-updated.table --
+Address                     Type        ServiceName            PortName   Backends                     RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.0.53:53/TCP           cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+10.96.0.10:53/UDP           ClusterIP   kube-system/kube-dns   dns-udp    10.244.0.53:53/UDP           cilium/cclrp-91b3f3266e0c7d07           Done     0s
+10.96.0.10:9153/TCP         ClusterIP   kube-system/kube-dns   metrics    10.244.1.53:9154/TCP                                                 Done     0s
+[fd00:10:96::10]:53/TCP     ClusterIP   kube-system/kube-dns   dns-tcp    [fd00:10:244::53]:53/TCP     cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+[fd00:10:96::10]:53/UDP     ClusterIP   kube-system/kube-dns   dns-udp    [fd00:10:244::53]:53/UDP     cilium/cclrp-91b3f3266e0c7d07           Done     0s
+[fd00:10:96::10]:9153/TCP   ClusterIP   kube-system/kube-dns   metrics    [fd00:10:244::53]:9154/TCP                                           Done     0s
+-- table-frontends-restored.table --
+Address                     Type        ServiceName            PortName   Backends                     RedirectTo   Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.1.53:53/TCP                                Done     0s
+10.96.0.10:53/UDP           ClusterIP   kube-system/kube-dns   dns-udp    10.244.1.53:53/UDP                                Done     0s
+10.96.0.10:9153/TCP         ClusterIP   kube-system/kube-dns   metrics    10.244.1.53:9154/TCP                              Done     0s
+[fd00:10:96::10]:53/TCP     ClusterIP   kube-system/kube-dns   dns-tcp    [fd00:10:244::53]:53/TCP                          Done     0s
+[fd00:10:96::10]:53/UDP     ClusterIP   kube-system/kube-dns   dns-udp    [fd00:10:244::53]:53/UDP                          Done     0s
+[fd00:10:96::10]:9153/TCP   ClusterIP   kube-system/kube-dns   metrics    [fd00:10:244::53]:9154/TCP                        Done     0s
+-- cclrp.expected --
+Policy          Matcher                       Backend Namespace  Port Mapping      Frontend                 Backends                       Error
+node-local-dns  service=kube-system/kube-dns  kube-system        53/TCP -> 53/TCP  10.96.0.10:53/TCP        1 => 10.244.0.53:53/TCP
+                                                                 53/TCP -> 53/TCP  [fd00:10:96::10]:53/TCP  1 => [fd00:10:244::53]:53/TCP
+                                                                 53/UDP -> 53/UDP  10.96.0.10:53/UDP        1 => 10.244.0.53:53/UDP
+                                                                 53/UDP -> 53/UDP  [fd00:10:96::10]:53/UDP  1 => [fd00:10:244::53]:53/UDP
+-- lbmaps-initial.expected --
+BE: ID=1 ADDR=10.244.1.53:53/TCP STATE=active
+BE: ID=2 ADDR=10.244.1.53:53/UDP STATE=active
+BE: ID=3 ADDR=10.244.1.53:9153/TCP STATE=active
+BE: ID=4 ADDR=[fd00:10:244::53]:53/TCP STATE=active
+BE: ID=5 ADDR=[fd00:10:244::53]:53/UDP STATE=active
+BE: ID=6 ADDR=[fd00:10:244::53]:9153/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+REV: ID=2 ADDR=10.96.0.10:53
+REV: ID=3 ADDR=10.96.0.10:9153
+REV: ID=4 ADDR=[fd00:10:96::10]:53
+REV: ID=5 ADDR=[fd00:10:96::10]:53
+REV: ID=6 ADDR=[fd00:10:96::10]:9153
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=0 ADDR=[fd00:10:96::10]:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=1 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=1 BEID=2 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=1 BEID=3 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=1 BEID=4 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=1 BEID=5 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=1 BEID=6 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+-- lbmaps-redirected.expected --
+BE: ID=3 ADDR=10.244.1.53:9153/TCP STATE=active
+BE: ID=4 ADDR=[fd00:10:244::53]:53/TCP STATE=active
+BE: ID=5 ADDR=[fd00:10:244::53]:53/UDP STATE=active
+BE: ID=6 ADDR=[fd00:10:244::53]:9153/TCP STATE=active
+BE: ID=7 ADDR=10.244.0.53:53/TCP STATE=active
+BE: ID=8 ADDR=10.244.0.53:53/UDP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+REV: ID=2 ADDR=10.96.0.10:53
+REV: ID=3 ADDR=10.96.0.10:9153
+REV: ID=4 ADDR=[fd00:10:96::10]:53
+REV: ID=5 ADDR=[fd00:10:96::10]:53
+REV: ID=6 ADDR=[fd00:10:96::10]:9153
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=0 ADDR=[fd00:10:96::10]:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=7 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=1 BEID=8 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=1 BEID=3 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=1 BEID=4 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=1 BEID=5 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=1 BEID=6 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+-- lbmaps-updated.expected --
+BE: ID=10 ADDR=[fd00:10:244::53]:9154/TCP STATE=active
+BE: ID=4 ADDR=[fd00:10:244::53]:53/TCP STATE=active
+BE: ID=5 ADDR=[fd00:10:244::53]:53/UDP STATE=active
+BE: ID=7 ADDR=10.244.0.53:53/TCP STATE=active
+BE: ID=8 ADDR=10.244.0.53:53/UDP STATE=active
+BE: ID=9 ADDR=10.244.1.53:9154/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+REV: ID=2 ADDR=10.96.0.10:53
+REV: ID=3 ADDR=10.96.0.10:9153
+REV: ID=4 ADDR=[fd00:10:96::10]:53
+REV: ID=5 ADDR=[fd00:10:96::10]:53
+REV: ID=6 ADDR=[fd00:10:96::10]:9153
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=0 ADDR=[fd00:10:96::10]:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=7 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=1 BEID=8 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=1 BEID=9 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=1 BEID=4 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=1 BEID=5 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=1 BEID=10 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+-- lbmaps-restored.expected --
+BE: ID=10 ADDR=[fd00:10:244::53]:9154/TCP STATE=active
+BE: ID=11 ADDR=10.244.1.53:53/TCP STATE=active
+BE: ID=12 ADDR=10.244.1.53:53/UDP STATE=active
+BE: ID=4 ADDR=[fd00:10:244::53]:53/TCP STATE=active
+BE: ID=5 ADDR=[fd00:10:244::53]:53/UDP STATE=active
+BE: ID=9 ADDR=10.244.1.53:9154/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+REV: ID=2 ADDR=10.96.0.10:53
+REV: ID=3 ADDR=10.96.0.10:9153
+REV: ID=4 ADDR=[fd00:10:96::10]:53
+REV: ID=5 ADDR=[fd00:10:96::10]:53
+REV: ID=6 ADDR=[fd00:10:96::10]:9153
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=0 ADDR=[fd00:10:96::10]:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=11 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=2 ADDR=10.96.0.10:53/UDP SLOT=1 BEID=12 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=3 ADDR=10.96.0.10:9153/TCP SLOT=1 BEID=9 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=4 ADDR=[fd00:10:96::10]:53/TCP SLOT=1 BEID=4 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=5 ADDR=[fd00:10:96::10]:53/UDP SLOT=1 BEID=5 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=6 ADDR=[fd00:10:96::10]:9153/TCP SLOT=1 BEID=10 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable

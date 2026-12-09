@@ -1,0 +1,86 @@
+# This file was not reviewed by a human before submission
+# Health retains errors for other policies as individual failures recover.
+
+hive start
+k8s/add first-policy.yaml second-policy.yaml
+db/cmp clusterwide-lrp-state both-errors.table
+* cclrp/health-cmp both-errors.expected
+
+k8s/add first-service.yaml
+db/cmp clusterwide-lrp-state second-error.table
+* cclrp/health-cmp second-error.expected
+
+k8s/delete second-policy.yaml
+db/cmp clusterwide-lrp-state recovered.table
+* cclrp/health-cmp recovered.expected
+
+-- first-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: first
+spec:
+  serviceMatcher:
+    namespace: test
+    serviceName: first
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: proxy
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+-- second-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: second
+spec:
+  serviceMatcher:
+    namespace: test
+    serviceName: second
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: proxy
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+-- first-service.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  name: first
+  namespace: test
+spec:
+  clusterIP: 10.96.0.80
+  ports:
+  - port: 80
+    protocol: TCP
+    targetPort: 80
+  selector:
+    app: web
+  type: ClusterIP
+-- both-errors.table --
+Name     BackendNamespace   Matcher                Mappings
+first    test               service=test/first     80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/first not found
+second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
+-- second-error.table --
+Name     BackendNamespace   Matcher                Mappings
+first    test               service=test/first     80->8080/TCP IPv4 frontends=[10.96.0.80:80/TCP] backends=[] error=
+second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
+-- recovered.table --
+Name     BackendNamespace   Matcher                Mappings
+first    test               service=test/first     80->8080/TCP IPv4 frontends=[10.96.0.80:80/TCP] backends=[] error=
+-- both-errors.expected --
+Degraded
+policy first: service test/first not found
+policy second: service test/second not found
+-- second-error.expected --
+Degraded
+policy second: service test/second not found
+-- recovered.expected --
+OK
+
