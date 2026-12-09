@@ -49,6 +49,8 @@ func TestClusterwideControllerBecomesIdle(t *testing.T) {
 
 	policies, err := NewCCLRPTable(db)
 	require.NoError(t, err)
+	lrps, err := NewLRPTable(db)
+	require.NoError(t, err)
 	states, err := NewCCLRPStateTable(db)
 	require.NoError(t, err)
 	skip, err := newDesiredSkipLBTable(db)
@@ -66,7 +68,7 @@ func TestClusterwideControllerBecomesIdle(t *testing.T) {
 
 	var passes atomic.Int64
 	c := newCCLRPController(cclrpControllerParams{
-		Log: log, DB: db, Policies: policies, States: states, SkipLB: skip, Pods: pods, Writer: w,
+		Log: log, DB: db, Policies: policies, LRPs: lrps, States: states, SkipLB: skip, Pods: pods, Writer: w,
 		Metrics:            newClusterwideLRPMetrics(),
 		NetNSCookieSupport: func() bool { passes.Add(1); return true },
 	})
