@@ -1,0 +1,188 @@
+# This file was not reviewed by a human before submission
+# Verify that ServiceMatcher backends follow local pod additions and removals.
+
+hive start
+
+k8s/add kube-dns.yaml kube-dns-v4.yaml nodelocal-dns-local.yaml
+k8s/add dns-policy.yaml
+
+db/cmp clusterwide-lrp-state cclrp-state-one-backend.table
+db/cmp frontends frontends-one-backend.table
+lb/maps-dump lbmaps-one-backend.actual
+* cmp lbmaps-one-backend.actual lbmaps-one-backend.expected
+lrp/clusterwide-list cclrp-one-backend.actual
+cmp cclrp-one-backend.actual cclrp-one-backend.expected
+
+# Adding a second matching local pod should add it as another redirect backend.
+k8s/add nodelocal-dns-second.yaml
+
+db/cmp clusterwide-lrp-state cclrp-state-two-backends.table
+db/cmp frontends frontends-two-backends.table
+lb/maps-dump lbmaps-two-backends.actual
+* cmp lbmaps-two-backends.actual lbmaps-two-backends.expected
+lrp/clusterwide-list cclrp-two-backends.actual
+cmp cclrp-two-backends.actual cclrp-two-backends.expected
+
+# Removing the original pod should leave the redirect using the second pod.
+k8s/delete nodelocal-dns-local.yaml
+
+db/cmp clusterwide-lrp-state cclrp-state-second-backend.table
+db/cmp frontends frontends-second-backend.table
+lb/maps-dump lbmaps-second-backend.actual
+* cmp lbmaps-second-backend.actual lbmaps-second-backend.expected
+lrp/clusterwide-list cclrp-second-backend.actual
+cmp cclrp-second-backend.actual cclrp-second-backend.expected
+
+-- kube-dns.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    k8s-app: kube-dns
+  name: kube-dns
+  namespace: kube-system
+spec:
+  clusterIP: 10.96.0.10
+  ports:
+  - name: dns-tcp
+    port: 53
+    protocol: TCP
+    targetPort: 53
+  selector:
+    k8s-app: kube-dns
+  type: ClusterIP
+
+-- kube-dns-v4.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    k8s-app: kube-dns
+    kubernetes.io/service-name: kube-dns
+  name: kube-dns-v4
+  namespace: kube-system
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+
+-- nodelocal-dns-local.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    k8s-app: node-local-dns
+  name: node-local-dns-local
+  namespace: kube-system
+spec:
+  nodeName: testnode
+  containers:
+  - name: node-cache
+    ports:
+    - containerPort: 53
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.53
+
+-- nodelocal-dns-second.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    k8s-app: node-local-dns
+  name: node-local-dns-second
+  namespace: kube-system
+spec:
+  nodeName: testnode
+  containers:
+  - name: node-cache
+    ports:
+    - containerPort: 53
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.54
+
+-- dns-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: node-local-dns
+spec:
+  serviceMatcher:
+    namespace: kube-system
+    serviceName: kube-dns
+  backendNamespace: kube-system
+  localEndpointSelector:
+    matchLabels:
+      k8s-app: node-local-dns
+  ports:
+  - port: 53
+    targetPort: 53
+    protocol: TCP
+
+-- cclrp-state-one-backend.table --
+Name             BackendNamespace   Matcher                        Mappings                                                                                                                                                                                                                                                                                                                                                                 Error
+node-local-dns   kube-system        service=kube-system/kube-dns   53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[10.244.0.53:53/TCP] error=
+-- frontends-one-backend.table --
+Address                     Type        ServiceName            PortName   Backends             RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.0.53:53/TCP   cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+-- lbmaps-one-backend.expected --
+BE: ID=2 ADDR=10.244.0.53:53/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=2 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+-- cclrp-one-backend.expected --
+Policy          Matcher                       Backend Namespace  Port Mapping      Frontend           Backends                 Error
+node-local-dns  service=kube-system/kube-dns  kube-system        53/TCP -> 53/TCP  10.96.0.10:53/TCP  1 => 10.244.0.53:53/TCP
+-- cclrp-state-two-backends.table --
+Name             BackendNamespace   Matcher                        Mappings                                                                                                                                                                                                                                                                                                                                                                 Error
+node-local-dns   kube-system        service=kube-system/kube-dns   53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[10.244.0.53:53/TCP, 10.244.0.54:53/TCP] error=
+-- frontends-two-backends.table --
+Address                     Type        ServiceName            PortName   Backends                                   RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.0.53:53/TCP, 10.244.0.54:53/TCP     cilium/cclrp-8d3ee4d22ba281f9           Done     0s      
+-- lbmaps-two-backends.expected --
+BE: ID=2 ADDR=10.244.0.53:53/TCP STATE=active
+BE: ID=3 ADDR=10.244.0.54:53/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=2 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=2 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=2 BEID=3 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+-- cclrp-two-backends.expected --
+Policy          Matcher                       Backend Namespace  Port Mapping      Frontend           Backends                 Error
+node-local-dns  service=kube-system/kube-dns  kube-system        53/TCP -> 53/TCP  10.96.0.10:53/TCP  1 => 10.244.0.53:53/TCP
+                                                                                                      2 => 10.244.0.54:53/TCP
+-- cclrp-state-second-backend.table --
+Name             BackendNamespace   Matcher                        Mappings                                                                                                                                                                                                                                                                                                                                                                 Error
+node-local-dns   kube-system        service=kube-system/kube-dns   53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[10.244.0.54:53/TCP] error=
+-- frontends-second-backend.table --
+Address                     Type        ServiceName            PortName   Backends             RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:53/TCP           ClusterIP   kube-system/kube-dns   dns-tcp    10.244.0.54:53/TCP   cilium/cclrp-8d3ee4d22ba281f9           Done     0s
+-- lbmaps-second-backend.expected --
+BE: ID=3 ADDR=10.244.0.54:53/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=3 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+-- cclrp-second-backend.expected --
+Policy          Matcher                       Backend Namespace  Port Mapping      Frontend           Backends                 Error
+node-local-dns  service=kube-system/kube-dns  kube-system        53/TCP -> 53/TCP  10.96.0.10:53/TCP  1 => 10.244.0.54:53/TCP
