@@ -31,6 +31,20 @@ retry {
   cmp skip.actual skip-metadata.expected
 }
 
+# Another policy claiming the same address must invalidate the existing policy.
+cp metadata-policy.yaml conflict-policy.yaml
+replace 'name: cloud-metadata' 'name: conflicting-metadata' conflict-policy.yaml
+k8s/add conflict-policy.yaml
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-empty.expected
+}
+k8s/delete conflict-policy.yaml
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-metadata.expected
+}
+
 # A second policy selecting the same pod keeps an independent contribution.
 k8s/add second-policy.yaml
 retry {
