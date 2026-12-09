@@ -1,0 +1,252 @@
+# This file was not reviewed by a human before submission
+# Verify CCLRP takes over a ServiceMatcher CLRP and that removal hands control back.
+
+hive start
+
+k8s/add dns-service.yaml dns-endpoints.yaml legacy-backend.yaml cclrp-remote-backend.yaml
+k8s/add legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-legacy.table
+
+# A CCLRP claim suppresses the legacy redirect even where it has no local backend.
+k8s/add cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-no-local-backend.table
+db/cmp --timeout=500ms frontends frontends-no-local-backend.table
+lrp/clusterwide-list cclrp-no-local.actual
+cmp cclrp-no-local.actual cclrp-no-local.expected
+
+# A local CCLRP backend takes over the frontend.
+k8s/add cclrp-local-backend.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-local-backend.table
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+lrp/clusterwide-list cclrp-local.actual
+cmp cclrp-local.actual cclrp-local.expected
+
+# Removing the CLRP while CCLRP remains has no effect.
+k8s/delete legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+db/cmp --timeout=500ms clusterwide-lrp-state state-local-backend.table
+
+# Removing CCLRP without CLRP leaves normal Service backends.
+k8s/delete cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-empty.table
+db/cmp --timeout=500ms frontends frontends-service.table
+
+# Restore CLRP, then back out CCLRP while CLRP remains.
+k8s/add legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-legacy.table
+k8s/add cclrp-policy.yaml
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+k8s/delete cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-empty.table
+db/cmp --timeout=500ms frontends frontends-legacy.table
+
+-- dns-service.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns
+  namespace: test
+spec:
+  clusterIP: 10.96.0.10
+  ports:
+  - name: dns-tcp
+    port: 53
+    protocol: TCP
+    targetPort: 53
+  - name: dns-udp
+    port: 53
+    protocol: UDP
+    targetPort: 53
+  selector:
+    app: dns
+  type: ClusterIP
+
+-- dns-endpoints.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    kubernetes.io/service-name: dns
+  name: dns-v4
+  namespace: test
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns-tcp
+  port: 53
+  protocol: TCP
+- name: dns-udp
+  port: 53
+  protocol: UDP
+
+-- legacy-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: legacy-dns
+  name: legacy-dns-local
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: dns
+    ports:
+    - containerPort: 53
+      name: dns-tcp
+      protocol: TCP
+    - containerPort: 53
+      name: dns-udp
+      protocol: UDP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.53
+  podIPs:
+  - ip: 10.244.0.53
+
+-- cclrp-remote-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: cclrp-dns
+  name: cclrp-dns-remote
+  namespace: test
+spec:
+  nodeName: testnode2
+  containers:
+  - name: dns
+    ports:
+    - containerPort: 53
+      name: dns-tcp
+      protocol: TCP
+    - containerPort: 53
+      name: dns-udp
+      protocol: UDP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.1.54
+  podIPs:
+  - ip: 10.244.1.54
+
+-- cclrp-local-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: cclrp-dns
+  name: cclrp-dns-local
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: dns
+    ports:
+    - containerPort: 53
+      name: dns-tcp
+      protocol: TCP
+    - containerPort: 53
+      name: dns-udp
+      protocol: UDP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.54
+  podIPs:
+  - ip: 10.244.0.54
+
+-- legacy-policy.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumLocalRedirectPolicy
+metadata:
+  name: legacy-dns
+  namespace: test
+spec:
+  redirectBackend:
+    localEndpointSelector:
+      matchLabels:
+        app: legacy-dns
+    toPorts:
+    - name: dns-tcp
+      port: "53"
+      protocol: TCP
+    - name: dns-udp
+      port: "53"
+      protocol: UDP
+  redirectFrontend:
+    serviceMatcher:
+      namespace: test
+      serviceName: dns
+
+-- cclrp-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: clusterwide-dns
+spec:
+  serviceMatcher:
+    namespace: test
+    serviceName: dns
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: cclrp-dns
+  ports:
+  - port: 53
+    targetPort: 53
+    protocol: TCP
+  - port: 53
+    targetPort: 53
+    protocol: UDP
+
+-- state-no-local-backend.table --
+Mappings
+53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[] error=; 53->53/UDP IPv4 frontends=[10.96.0.10:53/UDP] backends=[] error=
+
+-- state-local-backend.table --
+Mappings
+53->53/TCP IPv4 frontends=[10.96.0.10:53/TCP] backends=[10.244.0.54:53/TCP] error=; 53->53/UDP IPv4 frontends=[10.96.0.10:53/UDP] backends=[10.244.0.54:53/UDP] error=
+
+-- state-empty.table --
+Name             BackendNamespace   Matcher                       Mappings                                                                                       Error
+
+-- frontends-legacy.table --
+Address                    Type        ServiceName   PortName   Backends              RedirectTo                    Status
+10.96.0.10:53/TCP          ClusterIP   test/dns      dns-tcp    10.244.0.53:53/TCP    test/legacy-dns:local-redirectDone
+10.96.0.10:53/UDP          ClusterIP   test/dns      dns-udp    10.244.0.53:53/UDP    test/legacy-dns:local-redirectDone
+-- frontends-no-local-backend.table --
+Address                    Type        ServiceName   PortName   Backends              RedirectTo                    Status
+10.96.0.10:53/TCP          ClusterIP   test/dns      dns-tcp    10.244.1.53:53/TCP                                  Done
+10.96.0.10:53/UDP          ClusterIP   test/dns      dns-udp    10.244.1.53:53/UDP                                  Done
+-- frontends-cclrp.table --
+Address                    Type        ServiceName   PortName   Backends              RedirectTo                    Status
+10.96.0.10:53/TCP          ClusterIP   test/dns      dns-tcp    10.244.0.54:53/TCP    cilium/cclrp-31549b9a4b1ef8e4 Done
+10.96.0.10:53/UDP          ClusterIP   test/dns      dns-udp    10.244.0.54:53/UDP    cilium/cclrp-c433b5b69050d6bf Done
+-- frontends-service.table --
+Address                    Type        ServiceName   PortName   Backends              RedirectTo                    Status
+10.96.0.10:53/TCP          ClusterIP   test/dns      dns-tcp    10.244.1.53:53/TCP                                  Done
+10.96.0.10:53/UDP          ClusterIP   test/dns      dns-udp    10.244.1.53:53/UDP                                  Done
+-- cclrp-no-local.expected --
+Policy           Matcher           Backend Namespace  Port Mapping      Frontend           Backends       Error
+clusterwide-dns  service=test/dns  test               53/TCP -> 53/TCP  10.96.0.10:53/TCP  (no backends)
+                                                      53/UDP -> 53/UDP  10.96.0.10:53/UDP  (no backends)
+-- cclrp-local.expected --
+Policy           Matcher           Backend Namespace  Port Mapping      Frontend           Backends                 Error
+clusterwide-dns  service=test/dns  test               53/TCP -> 53/TCP  10.96.0.10:53/TCP  1 => 10.244.0.54:53/TCP
+                                                      53/UDP -> 53/UDP  10.96.0.10:53/UDP  1 => 10.244.0.54:53/UDP

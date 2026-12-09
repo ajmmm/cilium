@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
+// This file was not reviewed by a human before submission
 
 package redirectpolicy
 
@@ -59,6 +60,7 @@ type lrpControllerParams struct {
 	Log                *slog.Logger
 	DB                 *statedb.DB
 	LRPs               statedb.Table[*LocalRedirectPolicy]
+	CCLRPStates        statedb.Table[*ClusterwideLocalRedirectPolicyState]
 	Pods               statedb.Table[k8sTables.LocalPod]
 	DesiredSkipLB      statedb.RWTable[*desiredSkipLB]
 	Writer             *writer.Writer
@@ -118,7 +120,7 @@ func (c *lrpController) run(ctx context.Context, health cell.Health) error {
 
 		// Start a write transaction against the load-balancing tables and the desired skip LB
 		// table.
-		wtxn := c.p.Writer.WriteTxn(c.p.DesiredSkipLB)
+		wtxn := c.p.Writer.WriteTxn(c.p.DesiredSkipLB, c.p.CCLRPStates)
 
 		// Process all redirect policies to compute which frontends to redirect to local pods
 		// and which SkipLBMap entries to set.
@@ -218,20 +220,29 @@ func (c *lrpController) processRedirectPolicy(wtxn writer.WriteTxn, lrpID lb.Ser
 	// We reprocess this policy when any of its inputs change (watch channel closes).
 	ws := statedb.NewWatchSet()
 	ws.Add(watch)
+	cclrpStates, cclrpStatesWatch := c.p.CCLRPStates.AllWatch(wtxn)
+	ws.Add(cclrpStatesWatch)
+	var cclrpStateList []*ClusterwideLocalRedirectPolicyState
+	for state := range cclrpStates {
+		cclrpStateList = append(cclrpStateList, state)
+	}
+
+	redirectServiceName := lrp.RedirectServiceName()
 
 	cleanup := func(wtxn writer.WriteTxn) {
 		// Unset the redirect on all frontends.
 		if lrp.LRPType == lrpTypes.LRPTypeServiceMatcher {
 			targetName := lrp.ServiceID
 			for fe := range c.p.Writer.Frontends().List(wtxn, lb.FrontendByServiceName(targetName)) {
-				c.p.Writer.SetRedirectTo(wtxn, fe, nil)
+				if fe.RedirectTo != nil && fe.RedirectTo.Equal(redirectServiceName) {
+					c.p.Writer.SetRedirectTo(wtxn, fe, nil)
+				}
 			}
 		}
 
 		// Remove the pseudo-service and the backends
-		toName := lrpServiceName(lrpID)
-		c.p.Writer.DeleteBackendsOfService(wtxn, toName, source.Kubernetes)
-		c.p.Writer.DeleteServiceAndFrontends(wtxn, toName)
+		c.p.Writer.DeleteBackendsOfService(wtxn, redirectServiceName, source.Kubernetes)
+		c.p.Writer.DeleteServiceAndFrontends(wtxn, redirectServiceName)
 
 		// Clear the SkipLBs. Note that they're only deleted when the endpoint goes away.
 		for dsl := range c.p.DesiredSkipLB.All(wtxn) {
@@ -289,13 +300,13 @@ func (c *lrpController) processRedirectPolicy(wtxn writer.WriteTxn, lrpID lb.Ser
 		}
 	}
 	c.updateRedirectBackends(wtxn, lrp, matchingPods)
-	c.updateSkipLB(wtxn, ws, lrp, matchingPods)
-	c.updateRedirects(wtxn, ws, cleanup, lrp, matchingPods)
+	c.updateSkipLB(wtxn, ws, lrp, matchingPods, cclrpStateList)
+	c.updateRedirects(wtxn, ws, cleanup, lrp, matchingPods, cclrpStateList)
 
 	return ws, cleanup
 }
 
-func (c *lrpController) updateRedirects(wtxn writer.WriteTxn, ws *statedb.WatchSet, cleanup func(writer.WriteTxn), lrp *LocalRedirectPolicy, pods []podInfo) func(writer.WriteTxn) {
+func (c *lrpController) updateRedirects(wtxn writer.WriteTxn, ws *statedb.WatchSet, cleanup func(writer.WriteTxn), lrp *LocalRedirectPolicy, pods []podInfo, cclrpStates []*ClusterwideLocalRedirectPolicyState) func(writer.WriteTxn) {
 	lrpServiceName := lrp.RedirectServiceName()
 	switch lrp.LRPType {
 	case lrpTypes.LRPTypeServiceMatcher:
@@ -308,6 +319,12 @@ func (c *lrpController) updateRedirects(wtxn writer.WriteTxn, ws *statedb.WatchS
 		for fe := range fes {
 			// Only ClusterIP services can be redirected.
 			if fe.Type != lb.SVCTypeClusterIP {
+				continue
+			}
+			if cclrpClaimsFrontend(cclrpStates, lrp, fe) {
+				if fe.RedirectTo != nil && fe.RedirectTo.Equal(lrpServiceName) {
+					c.p.Writer.SetRedirectTo(wtxn, fe, nil)
+				}
 				continue
 			}
 
@@ -328,6 +345,12 @@ func (c *lrpController) updateRedirects(wtxn writer.WriteTxn, ws *statedb.WatchS
 		for _, feM := range lrp.FrontendMappings {
 			fe, _, watch, found := c.p.Writer.Frontends().GetWatch(wtxn, lb.FrontendByAddress(feM.feAddr))
 			ws.Add(watch)
+			if found && cclrpClaimsFrontend(cclrpStates, lrp, fe) {
+				if fe.Type == lb.SVCTypeLocalRedirect && fe.ServiceName.Equal(lrpServiceName) {
+					c.p.Writer.DeleteFrontend(wtxn, feM.feAddr)
+				}
+				continue
+			}
 			if len(pods) == 0 {
 				// No pods exist to redirect the traffic to. If we previously installed a
 				// LocalRedirect frontend for this LRP, remove it so traffic falls back to
@@ -603,7 +626,7 @@ func shouldRedirectFrontend(log *slog.Logger, lrp *LocalRedirectPolicy, fe *lb.F
 	return true
 }
 
-func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet, lrp *LocalRedirectPolicy, pods []podInfo) {
+func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet, lrp *LocalRedirectPolicy, pods []podInfo, cclrpStates []*ClusterwideLocalRedirectPolicyState) {
 	// Update the desired skiplb state. The Table[desiredSkipLB] holds all local endpoints filled in
 	// from EndpointManager. We may see the endpoint first and thus have the netns cookie and can
 	// reconcile immediately, or we may see LRP & pod first and thus have to wait for the EndpointManager
@@ -643,7 +666,7 @@ func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet,
 			if newRedirects == nil {
 				newRedirects = map[lb.ServiceName][]lb.L3n4Addr{}
 			}
-			newRedirects[toName] = c.frontendsToSkip(wtxn, ws, lrp)
+			newRedirects[toName] = c.frontendsToSkip(wtxn, ws, lrp, cclrpStates)
 
 			if skipRedirectsEqual(skiplb.SkipRedirectForFrontends, newRedirects) {
 				continue
@@ -672,7 +695,7 @@ func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet,
 	}
 }
 
-func (c *lrpController) frontendsToSkip(txn statedb.ReadTxn, ws *statedb.WatchSet, lrp *LocalRedirectPolicy) []lb.L3n4Addr {
+func (c *lrpController) frontendsToSkip(txn statedb.ReadTxn, ws *statedb.WatchSet, lrp *LocalRedirectPolicy, cclrpStates []*ClusterwideLocalRedirectPolicyState) []lb.L3n4Addr {
 	if !lrp.SkipRedirectFromBackend {
 		return nil
 	}
@@ -690,11 +713,35 @@ func (c *lrpController) frontendsToSkip(txn statedb.ReadTxn, ws *statedb.WatchSe
 	ws.Add(watch)
 
 	for fe := range fes {
+		if cclrpClaimsFrontend(cclrpStates, lrp, fe) {
+			continue
+		}
 		if lrp.LRPType == lrpTypes.LRPTypeAddressMatcher || fe.RedirectTo != nil {
 			feAddrs = append(feAddrs, fe.Address)
 		}
 	}
 	return feAddrs
+}
+
+func cclrpClaimsFrontend(states []*ClusterwideLocalRedirectPolicyState, lrp *LocalRedirectPolicy, fe *lb.Frontend) bool {
+	for _, state := range states {
+		for _, mapping := range state.Mappings {
+			if mapping.Port != fe.ServicePort || mapping.Protocol != fe.Address.Protocol() {
+				continue
+			}
+			if state.ServiceMatcher != nil && state.ServiceMatcher.Equal(lrp.ServiceID) {
+				return true
+			}
+			if state.AddressMatcher != nil {
+				for _, address := range mapping.Frontends {
+					if address == fe.Address {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 type podAddr struct {
