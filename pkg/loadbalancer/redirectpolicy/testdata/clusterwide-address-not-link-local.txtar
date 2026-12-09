@@ -1,0 +1,35 @@
+# This file was not reviewed by a human before submission
+# Non-link-local addressMatcher IPs are rejected by the agent parser.
+
+hive start
+
+k8s/add invalid-address-policy.yaml
+
+db/cmp clusterwide-lrps policies.table
+db/cmp clusterwide-lrp-state state.table
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp.expected
+
+-- invalid-address-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: invalid-address
+spec:
+  addressMatcher:
+    ip: 192.0.2.10
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: proxy
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+
+-- policies.table --
+Name   BackendNamespace   Matcher   Ports   Selector
+-- state.table --
+Name   BackendNamespace   Matcher   Mappings   Error
+-- cclrp.expected --
+Policy  Matcher  Backend Namespace  Port Mapping  Frontend  Backends  Error

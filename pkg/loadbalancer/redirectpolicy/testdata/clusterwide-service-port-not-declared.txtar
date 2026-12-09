@@ -1,0 +1,174 @@
+# This file was not reviewed by a human before submission
+# An undeclared Service port is reported on its mapping and recovers after a Service update.
+
+hive start
+
+k8s/add dns-service.yaml dns-endpoints.yaml backend.yaml policy.yaml
+
+db/cmp clusterwide-lrp-state state.table
+db/cmp frontends frontends.table
+lb/maps-dump lbmaps-undeclared.actual
+* cmp lbmaps-undeclared.actual lbmaps-undeclared.expected
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp-undeclared.expected
+
+# Declaring the mapped port on the Service clears the mapping error and enables the redirect.
+k8s/update dns-service-updated.yaml dns-endpoints-updated.yaml
+
+db/cmp clusterwide-lrp-state state-recovered.table
+db/cmp frontends frontends-recovered.table
+lb/maps-dump lbmaps-recovered.actual
+* cmp lbmaps-recovered.actual lbmaps-recovered.expected
+lrp/clusterwide-list cclrp-recovered.actual
+cmp cclrp-recovered.actual cclrp-recovered.expected
+
+-- dns-service.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns
+  namespace: test
+spec:
+  clusterIP: 10.96.0.10
+  ports:
+  - name: dns
+    port: 53
+    protocol: TCP
+    targetPort: 53
+  selector:
+    app: dns
+  type: ClusterIP
+
+-- dns-endpoints.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    kubernetes.io/service-name: dns
+  name: dns-v4
+  namespace: test
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: dns
+  port: 53
+  protocol: TCP
+
+-- dns-service-updated.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  name: dns
+  namespace: test
+spec:
+  clusterIP: 10.96.0.10
+  ports:
+  - name: web
+    port: 80
+    protocol: TCP
+    targetPort: 80
+  selector:
+    app: dns
+  type: ClusterIP
+
+-- dns-endpoints-updated.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    kubernetes.io/service-name: dns
+  name: dns-v4
+  namespace: test
+endpoints:
+- addresses:
+  - 10.244.1.53
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: web
+  port: 80
+  protocol: TCP
+
+-- backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: proxy
+  name: proxy
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  podIP: 10.244.0.80
+  phase: Running
+
+-- policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: undeclared-port
+spec:
+  serviceMatcher:
+    namespace: test
+    serviceName: dns
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: proxy
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+
+-- state.table --
+Name             BackendNamespace   Matcher                    Mappings
+undeclared-port  test               service=test/dns           80->8080/TCP IPv4 frontends=[] eligible-backends=[10.244.0.80:8080/TCP] error=service test/dns has no frontend for port 80/TCP
+-- frontends.table --
+Address                Type        ServiceName   PortName   Backends                 RedirectTo   Flags   Status   Since   Error
+10.96.0.10:53/TCP      ClusterIP   test/dns      dns        10.244.1.53:53/TCP                            Done     0s
+-- lbmaps-undeclared.expected --
+BE: ID=1 ADDR=10.244.1.53:53/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.10:53
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.10:53/TCP SLOT=1 BEID=1 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+-- cclrp-undeclared.expected --
+Policy           Matcher           Backend Namespace  Port Mapping        Frontend              Backends                   Error
+undeclared-port  service=test/dns  test               80/TCP -> 8080/TCP  (no frontends, IPv4)  1 => 10.244.0.80:8080/TCP  service test/dns has no frontend for port 80/TCP
+-- state-recovered.table --
+Name             BackendNamespace   Matcher                    Mappings
+undeclared-port  test               service=test/dns           80->8080/TCP IPv4 frontends=[10.96.0.10:80/TCP] backends=[10.244.0.80:8080/TCP] error=
+-- frontends-recovered.table --
+Address               Type        ServiceName   PortName   Backends               RedirectTo                      Flags   Status   Since   Error
+10.96.0.10:80/TCP     ClusterIP   test/dns      web        10.244.0.80:8080/TCP   cilium/cclrp-6716459107348c95           Done     0s
+-- lbmaps-recovered.expected --
+BE: ID=3 ADDR=10.244.0.80:8080/TCP STATE=active
+REV: ID=2 ADDR=10.96.0.10:80
+SVC: ID=0 ADDR=10.96.0.10:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=2 ADDR=10.96.0.10:80/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=2 ADDR=10.96.0.10:80/TCP SLOT=1 BEID=3 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+-- cclrp-recovered.expected --
+Policy           Matcher           Backend Namespace  Port Mapping        Frontend           Backends                   Error
+undeclared-port  service=test/dns  test               80/TCP -> 8080/TCP  10.96.0.10:80/TCP  1 => 10.244.0.80:8080/TCP

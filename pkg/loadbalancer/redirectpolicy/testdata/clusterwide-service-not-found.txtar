@@ -1,0 +1,129 @@
+# This file was not reviewed by a human before submission
+# A missing ServiceMatcher target is reported and recovers when the Service appears.
+
+hive start
+
+k8s/add missing-service-policy.yaml backend.yaml
+
+db/cmp clusterwide-lrps policies.table
+db/cmp clusterwide-lrp-state state.table
+db/cmp frontends frontends.table
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp-missing.expected
+
+# Adding the Service and its endpoints clears the node-local error and applies the redirect.
+k8s/add service.yaml endpoints.yaml
+
+db/cmp clusterwide-lrp-state state-recovered.table
+db/cmp frontends frontends-recovered.table
+lb/maps-dump lbmaps-recovered.actual
+* cmp lbmaps-recovered.actual lbmaps-recovered.expected
+lrp/clusterwide-list cclrp-recovered.actual
+cmp cclrp-recovered.actual cclrp-recovered.expected
+
+-- missing-service-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: missing-service
+spec:
+  serviceMatcher:
+    namespace: test
+    serviceName: absent
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: proxy
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+
+-- backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: proxy
+  name: proxy
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  podIP: 10.244.0.80
+  phase: Running
+
+-- service.yaml --
+apiVersion: v1
+kind: Service
+metadata:
+  name: absent
+  namespace: test
+spec:
+  clusterIP: 10.96.0.80
+  ports:
+  - name: web
+    port: 80
+    protocol: TCP
+    targetPort: 80
+  selector:
+    app: web
+  type: ClusterIP
+
+-- endpoints.yaml --
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+addressType: IPv4
+metadata:
+  labels:
+    endpointslice.kubernetes.io/managed-by: endpointslice-controller.k8s.io
+    kubernetes.io/service-name: absent
+  name: absent-v4
+  namespace: test
+endpoints:
+- addresses:
+  - 10.244.1.80
+  conditions:
+    ready: true
+    serving: true
+    terminating: false
+  nodeName: testnode2
+ports:
+- name: web
+  port: 80
+  protocol: TCP
+
+-- policies.table --
+Name             BackendNamespace   Matcher                       Ports          Selector
+missing-service  test               service=test/absent           80->8080/TCP   &LabelSelector{MatchLabels:map[string]string{k8s:app: proxy,},MatchExpressions:[]LabelSelectorRequirement{},}
+-- state.table --
+Name             BackendNamespace   Matcher                       Mappings
+missing-service  test               service=test/absent           80->8080/TCP IPv4 frontends=[] eligible-backends=[10.244.0.80:8080/TCP] error=service test/absent not found
+-- frontends.table --
+Address   Type   ServiceName   PortName   Backends   RedirectTo   Flags   Status   Since   Error
+-- cclrp-missing.expected --
+Policy           Matcher              Backend Namespace  Port Mapping        Frontend              Backends                   Error
+missing-service  service=test/absent  test               80/TCP -> 8080/TCP  (no frontends, IPv4)  1 => 10.244.0.80:8080/TCP  service test/absent not found
+-- state-recovered.table --
+Name             BackendNamespace   Matcher                       Mappings
+missing-service  test               service=test/absent           80->8080/TCP IPv4 frontends=[10.96.0.80:80/TCP] backends=[10.244.0.80:8080/TCP] error=
+-- frontends-recovered.table --
+Address               Type        ServiceName   PortName   Backends               RedirectTo                      Flags   Status   Since   Error
+10.96.0.80:80/TCP     ClusterIP   test/absent   web        10.244.0.80:8080/TCP   cilium/cclrp-62194401e904e529           Done     0s
+-- lbmaps-recovered.expected --
+BE: ID=2 ADDR=10.244.0.80:8080/TCP STATE=active
+REV: ID=1 ADDR=10.96.0.80:80
+SVC: ID=0 ADDR=10.96.0.80:0/ANY SLOT=0 LBALG=undef AFFTimeout=0 COUNT=0 QCOUNT=0 FLAGS=ClusterIP+non-routable
+SVC: ID=1 ADDR=10.96.0.80:80/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=10.96.0.80:80/TCP SLOT=1 BEID=2 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
+-- cclrp-recovered.expected --
+Policy           Matcher              Backend Namespace  Port Mapping        Frontend           Backends                   Error
+missing-service  service=test/absent  test               80/TCP -> 8080/TCP  10.96.0.80:80/TCP  1 => 10.244.0.80:8080/TCP
