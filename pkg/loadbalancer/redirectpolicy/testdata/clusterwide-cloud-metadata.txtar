@@ -1,0 +1,98 @@
+# This file was not reviewed by a human before submission
+# Verify an IPv4 cloud metadata address redirects to a local proxy on port 8080.
+
+hive start
+
+k8s/add metadata-policy.yaml metadata-proxy-local.yaml metadata-proxy-remote.yaml
+
+db/cmp clusterwide-lrps table-clusterwidelrps.table
+db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
+db/cmp frontends table-frontends.table
+lb/maps-dump lbmaps-cloud.actual
+* cmp lbmaps-cloud.actual lbmaps-cloud.expected
+
+lrp/clusterwide-list cclrp.actual
+cmp cclrp.actual cclrp.expected
+
+-- metadata-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: cloud-metadata
+spec:
+  addressMatcher:
+    ip: 169.254.169.254
+  backendNamespace: kube-system
+  localEndpointSelector:
+    matchLabels:
+      app: metadata-proxy
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
+
+-- metadata-proxy-local.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: metadata-proxy
+  name: metadata-proxy-local
+  namespace: kube-system
+spec:
+  nodeName: testnode
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  podIP: 10.244.0.80
+  podIPs:
+  - ip: 10.244.0.80
+  phase: Running
+
+-- metadata-proxy-remote.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: metadata-proxy
+  name: metadata-proxy-remote
+  namespace: kube-system
+spec:
+  nodeName: testnode2
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  podIP: 10.244.1.80
+  podIPs:
+  - ip: 10.244.1.80
+  phase: Running
+
+-- table-clusterwidelrps.table --
+Name             BackendNamespace   Matcher                   Ports          Selector
+cloud-metadata   kube-system        address=169.254.169.254   80->8080/TCP   &LabelSelector{MatchLabels:map[string]string{k8s:app: metadata-proxy,},MatchExpressions:[]LabelSelectorRequirement{},}
+-- table-clusterwidelrpstate.table --
+Name             BackendNamespace   Matcher                   Mappings                                                                                      Error
+cloud-metadata   kube-system        address=169.254.169.254   80->8080/TCP IPv4 frontends=[169.254.169.254:80/TCP] backends=[10.244.0.80:8080/TCP] error=
+-- table-frontends.table --
+Address                  Type            ServiceName                     PortName   Backends               RedirectTo   Flags   Status   Since   Error
+169.254.169.254:80/TCP   LocalRedirect   cilium/cclrp-42761f2c3faee411              10.244.0.80:8080/TCP                        Done     0s
+-- cclrp.expected --
+Policy          Matcher                  Backend Namespace  Port Mapping        Frontend                Backends                   Error
+cloud-metadata  address=169.254.169.254  kube-system        80/TCP -> 8080/TCP  169.254.169.254:80/TCP  1 => 10.244.0.80:8080/TCP
+-- lbmaps-cloud.expected --
+BE: ID=1 ADDR=10.244.0.80:8080/TCP STATE=active
+REV: ID=1 ADDR=169.254.169.254:80
+SVC: ID=1 ADDR=169.254.169.254:80/TCP SLOT=0 LBALG=undef AFFTimeout=0 COUNT=1 QCOUNT=0 FLAGS=LocalRedirect
+SVC: ID=1 ADDR=169.254.169.254:80/TCP SLOT=1 BEID=1 COUNT=0 QCOUNT=0 FLAGS=LocalRedirect
