@@ -1,0 +1,176 @@
+#! --lrp-address-matcher-cidrs=169.254.169.0/24
+# This file was not reviewed by a human before submission
+# Verify CCLRP takes over an AddressMatcher CLRP and removal hands control back.
+
+hive start
+
+k8s/add legacy-backend.yaml cclrp-remote-backend.yaml
+k8s/add legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-legacy.table
+
+# A CCLRP claim removes the legacy synthetic frontend, even without local backends.
+k8s/add cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-no-local-backend.table
+db/cmp --timeout=500ms frontends frontends-no-local-backend.table
+lrp/clusterwide-list cclrp-no-local.actual
+cmp cclrp-no-local.actual cclrp-no-local.expected
+
+# A local CCLRP backend takes over the address.
+k8s/add cclrp-local-backend.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-local-backend.table
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+lrp/clusterwide-list cclrp-local.actual
+cmp cclrp-local.actual cclrp-local.expected
+
+# Removing CLRP leaves CCLRP in control.
+k8s/delete legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+
+# Removing CCLRP leaves no synthetic frontend without a legacy policy.
+k8s/delete cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-empty.table
+* db/empty frontends
+
+# Restore CLRP, then remove CCLRP to verify that CLRP resumes.
+k8s/add legacy-policy.yaml
+db/cmp --timeout=500ms frontends frontends-legacy.table
+k8s/add cclrp-policy.yaml
+db/cmp --timeout=500ms frontends frontends-cclrp.table
+k8s/delete cclrp-policy.yaml
+db/cmp --timeout=500ms clusterwide-lrp-state state-empty.table
+db/cmp --timeout=500ms frontends frontends-legacy.table
+
+-- legacy-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: legacy-metadata
+  name: legacy-metadata-local
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.80
+  podIPs:
+  - ip: 10.244.0.80
+
+-- cclrp-remote-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: cclrp-metadata
+  name: cclrp-metadata-remote
+  namespace: test
+spec:
+  nodeName: testnode2
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.1.80
+  podIPs:
+  - ip: 10.244.1.80
+
+-- cclrp-local-backend.yaml --
+apiVersion: v1
+kind: Pod
+metadata:
+  labels:
+    app: cclrp-metadata
+  name: cclrp-metadata-local
+  namespace: test
+spec:
+  nodeName: testnode
+  containers:
+  - name: proxy
+    ports:
+    - containerPort: 8080
+      protocol: TCP
+status:
+  conditions:
+  - status: "True"
+    type: Ready
+  phase: Running
+  podIP: 10.244.0.81
+  podIPs:
+  - ip: 10.244.0.81
+
+-- legacy-policy.yaml --
+apiVersion: cilium.io/v2
+kind: CiliumLocalRedirectPolicy
+metadata:
+  name: legacy-metadata
+  namespace: test
+spec:
+  redirectFrontend:
+    addressMatcher:
+      ip: 169.254.169.254
+      toPorts:
+      - port: "80"
+        protocol: TCP
+  redirectBackend:
+    localEndpointSelector:
+      matchLabels:
+        app: legacy-metadata
+    toPorts:
+    - port: "8080"
+      protocol: TCP
+
+-- cclrp-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: clusterwide-metadata
+spec:
+  addressMatcher:
+    ip: 169.254.169.254
+  backendNamespace: test
+  localEndpointSelector:
+    matchLabels:
+      app: cclrp-metadata
+  ports:
+  - port: 80
+    targetPort: 8080
+    protocol: TCP
+
+-- frontends-legacy.table --
+Address
+169.254.169.254:80/TCP
+-- state-no-local-backend.table --
+Mappings
+80->8080/TCP IPv4 frontends=[169.254.169.254:80/TCP] backends=[] error=
+
+-- frontends-no-local-backend.table --
+Address
+-- cclrp-no-local.expected --
+Policy                Matcher                  Backend Namespace  Port Mapping        Frontend                Backends       Error
+clusterwide-metadata  address=169.254.169.254  test               80/TCP -> 8080/TCP  169.254.169.254:80/TCP  (no backends)
+-- state-local-backend.table --
+Mappings
+80->8080/TCP IPv4 frontends=[169.254.169.254:80/TCP] backends=[10.244.0.81:8080/TCP] error=
+
+-- frontends-cclrp.table --
+Address
+169.254.169.254:80/TCP
+-- cclrp-local.expected --
+Policy                Matcher                  Backend Namespace  Port Mapping        Frontend                Backends                   Error
+clusterwide-metadata  address=169.254.169.254  test               80/TCP -> 8080/TCP  169.254.169.254:80/TCP  1 => 10.244.0.81:8080/TCP
+-- state-empty.table --
+Name                      BackendNamespace   Matcher   Mappings   Error

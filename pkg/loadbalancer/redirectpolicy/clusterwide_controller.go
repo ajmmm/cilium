@@ -42,6 +42,7 @@ type cclrpControllerParams struct {
 	Log      *slog.Logger
 	DB       *statedb.DB
 	Policies statedb.Table[*ClusterwideLocalRedirectPolicy]
+	LRPs     statedb.Table[*LocalRedirectPolicy]
 	States   statedb.RWTable[*ClusterwideLocalRedirectPolicyState]
 	Pods     statedb.Table[k8sTables.LocalPod]
 	Writer   *writer.Writer
@@ -72,11 +73,13 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 
 	lastHealthError := ""
 	for {
-		wtxn := c.p.Writer.WriteTxn(c.p.States)
+		wtxn := c.p.Writer.WriteTxn(c.p.States, c.p.LRPs)
 		watchSet := statedb.NewWatchSet()
 
 		policies, policiesWatch := c.p.Policies.AllWatch(wtxn)
 		watchSet.Add(policiesWatch)
+		lrps, lrpsWatch := c.p.LRPs.AllWatch(wtxn)
+		watchSet.Add(lrpsWatch)
 		pods, podsWatch := c.p.Pods.AllWatch(wtxn)
 		watchSet.Add(podsWatch)
 		services, servicesWatch := c.p.Writer.Services().AllWatch(wtxn)
@@ -94,6 +97,10 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 		for policy := range policies {
 			policyList = append(policyList, policy)
 		}
+		lrpList := make([]*LocalRedirectPolicy, 0)
+		for lrp := range lrps {
+			lrpList = append(lrpList, lrp)
+		}
 		podList := make([]k8sTables.LocalPod, 0)
 		for pod := range pods {
 			podList = append(podList, pod)
@@ -108,7 +115,7 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 		}
 		servicesInitialized := watchClosed(servicesInitWatch)
 		frontendsInitialized := watchClosed(frontendsInitWatch)
-		plans := c.compile(policyList, podList, serviceList, frontendList, servicesInitialized && frontendsInitialized)
+		plans := c.compile(policyList, lrpList, podList, serviceList, frontendList, servicesInitialized && frontendsInitialized)
 		active := sets.New[string]()
 		retry := false
 		var reconciliationErrors []string
@@ -195,6 +202,7 @@ type cclrpMappingPlan struct {
 	serviceName       lb.ServiceName
 	backends          []lb.Backend
 	frontends         []*lb.Frontend
+	takeoverFrontends []*lb.Frontend
 	frontendAddresses []lb.L3n4Addr
 	error             string
 }
@@ -207,6 +215,7 @@ type cclrpPlan struct {
 
 func (c *cclrpController) compile(
 	policies []*ClusterwideLocalRedirectPolicy,
+	lrps []*LocalRedirectPolicy,
 	pods []k8sTables.LocalPod,
 	services []*lb.Service,
 	frontends []*lb.Frontend,
@@ -217,6 +226,10 @@ func (c *cclrpController) compile(
 	frontendsByService := map[lb.ServiceName][]*lb.Frontend{}
 	frontendsByAddress := map[lb.L3n4Addr]*lb.Frontend{}
 	servicesByName := map[lb.ServiceName]*lb.Service{}
+	lrpRedirectServices := sets.New[lb.ServiceName]()
+	for _, lrp := range lrps {
+		lrpRedirectServices.Insert(lrp.RedirectServiceName())
+	}
 	for _, service := range services {
 		servicesByName[service.Name] = service
 	}
@@ -241,8 +254,11 @@ func (c *cclrpController) compile(
 				frontendAddress := lb.NewL3n4Addr(mapping.port.Protocol, cmtypes.AddrClusterFrom(*policy.AddressMatcher, 0), mapping.port.Port, lb.ScopeExternal)
 				mapping.frontendAddresses = append(mapping.frontendAddresses, frontendAddress)
 				if existing := frontendsByAddress[frontendAddress]; existing != nil &&
-					(existing.Type != lb.SVCTypeLocalRedirect || !existing.ServiceName.Equal(mapping.serviceName)) {
+					(existing.Type != lb.SVCTypeLocalRedirect ||
+						(!existing.ServiceName.Equal(mapping.serviceName) && !lrpRedirectServices.Has(existing.ServiceName))) {
 					mapping.error = fmt.Sprintf("address %s is owned by service %s", frontendAddress.StringWithProtocol(), existing.ServiceName)
+				} else if existing != nil && lrpRedirectServices.Has(existing.ServiceName) {
+					mapping.takeoverFrontends = append(mapping.takeoverFrontends, existing)
 				}
 				claims[frontendAddress] = append(claims[frontendAddress], mapping)
 				continue
@@ -254,7 +270,7 @@ func (c *cclrpController) compile(
 				}
 				mapping.frontends = append(mapping.frontends, frontend)
 				mapping.frontendAddresses = append(mapping.frontendAddresses, frontend.Address)
-				if frontend.RedirectTo != nil && !frontend.RedirectTo.Equal(mapping.serviceName) {
+				if frontend.RedirectTo != nil && !frontend.RedirectTo.Equal(mapping.serviceName) && !lrpRedirectServices.Has(*frontend.RedirectTo) {
 					mapping.error = fmt.Sprintf("frontend %s is already redirected to service %s", frontend.Address.StringWithProtocol(), *frontend.RedirectTo)
 				}
 				claims[frontend.Address] = append(claims[frontend.Address], mapping)
@@ -453,6 +469,12 @@ func (c *cclrpController) apply(wtxn writer.WriteTxn, plan *cclrpPlan, previous 
 
 		if plan.policy.AddressMatcher != nil {
 			c.clearRedirects(wtxn, mapping.serviceName)
+			for _, frontend := range mapping.takeoverFrontends {
+				current, _, found := c.p.Writer.Frontends().Get(wtxn, lb.FrontendByAddress(frontend.Address))
+				if found && current.ServiceName.Equal(frontend.ServiceName) {
+					c.p.Writer.DeleteFrontend(wtxn, frontend.Address)
+				}
+			}
 			var frontends []lb.FrontendParams
 			if len(backends) > 0 && mapping.error == "" {
 				address := lb.NewL3n4Addr(mapping.port.Protocol, cmtypes.AddrClusterFrom(*plan.policy.AddressMatcher, 0), mapping.port.Port, lb.ScopeExternal)
