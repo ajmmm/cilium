@@ -81,6 +81,7 @@ var Cell = cell.Module(
 	),
 
 	metrics.Metric(newControllerMetrics),
+	metrics.Metric(newClusterwideLRPMetrics),
 
 	cell.Provide(lrpAPI, clusterwideLRPAPI),
 )

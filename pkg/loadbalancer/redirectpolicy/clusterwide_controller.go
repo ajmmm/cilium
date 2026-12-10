@@ -46,6 +46,7 @@ type cclrpControllerParams struct {
 	States   statedb.RWTable[*ClusterwideLocalRedirectPolicyState]
 	Pods     statedb.Table[k8sTables.LocalPod]
 	Writer   *writer.Writer
+	Metrics  *clusterwideLRPMetrics
 }
 
 type cclrpController struct {
@@ -119,6 +120,9 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 		active := sets.New[string]()
 		retry := false
 		var reconciliationErrors []string
+		var policiesWithErrors int
+		var newErrors int
+		policyErrorReasons := map[ClusterwideLocalRedirectPolicyErrorReason]int{}
 
 		for _, plan := range plans {
 			active.Insert(plan.policy.Name)
@@ -128,12 +132,24 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 			}
 			if err := c.apply(wtxn, plan, previous); err != nil {
 				plan.state.Error = appendError(plan.state.Error, err.Error())
+				plan.state.Errors = append(plan.state.Errors, ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPApplyFailed, Message: err.Error()})
 				retry = true
 				c.p.Log.Error("Failed to reconcile CCLRP",
 					logfields.Name, plan.policy.Name,
 					logfields.Error, err)
 			}
 			if plan.state.Error != "" {
+				policiesWithErrors++
+				reasons := sets.New[ClusterwideLocalRedirectPolicyErrorReason]()
+				for _, policyError := range plan.state.Errors {
+					reasons.Insert(policyError.Reason)
+				}
+				for reason := range reasons {
+					policyErrorReasons[reason]++
+				}
+				if previous == nil || previous.UID != plan.state.UID || previous.Error == "" {
+					newErrors++
+				}
 				reconciliationErrors = append(reconciliationErrors, fmt.Sprintf("policy %s: %s", plan.policy.Name, plan.state.Error))
 			}
 			c.insertState(wtxn, plan.state)
@@ -171,6 +187,12 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 			stateInit = nil
 		}
 		wtxn.Commit()
+		c.p.Metrics.Policies.Set(float64(len(plans)))
+		c.p.Metrics.PoliciesWithErrors.Set(float64(policiesWithErrors))
+		c.p.Metrics.PolicyErrorsTotal.Add(float64(newErrors))
+		for _, reason := range clusterwideLRPErrorReasons {
+			c.p.Metrics.PolicyErrorsByReason.WithLabelValues(string(reason)).Set(float64(policyErrorReasons[reason]))
+		}
 
 		slices.Sort(reconciliationErrors)
 		healthError := strings.Join(reconciliationErrors, "\n")
@@ -204,7 +226,7 @@ type cclrpMappingPlan struct {
 	frontends         []*lb.Frontend
 	takeoverFrontends []*lb.Frontend
 	frontendAddresses []lb.L3n4Addr
-	error             string
+	error             *ClusterwideLocalRedirectPolicyError
 }
 
 type cclrpPlan struct {
@@ -244,7 +266,7 @@ func (c *cclrpController) compile(
 		if policy.ServiceMatcher != nil && serviceFrontendsInitialized {
 			if _, found := servicesByName[*policy.ServiceMatcher]; !found {
 				for _, mapping := range plan.mappings {
-					mapping.error = fmt.Sprintf("service %s not found", *policy.ServiceMatcher)
+					mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPServiceNotFound, Message: fmt.Sprintf("service %s not found", *policy.ServiceMatcher)}
 				}
 			}
 		}
@@ -256,7 +278,7 @@ func (c *cclrpController) compile(
 				if existing := frontendsByAddress[frontendAddress]; existing != nil &&
 					(existing.Type != lb.SVCTypeLocalRedirect ||
 						(!existing.ServiceName.Equal(mapping.serviceName) && !lrpRedirectServices.Has(existing.ServiceName))) {
-					mapping.error = fmt.Sprintf("address %s is owned by service %s", frontendAddress.StringWithProtocol(), existing.ServiceName)
+					mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPFrontendConflict, Message: fmt.Sprintf("address %s is owned by service %s", frontendAddress.StringWithProtocol(), existing.ServiceName)}
 				} else if existing != nil && lrpRedirectServices.Has(existing.ServiceName) {
 					mapping.takeoverFrontends = append(mapping.takeoverFrontends, existing)
 				}
@@ -271,13 +293,13 @@ func (c *cclrpController) compile(
 				mapping.frontends = append(mapping.frontends, frontend)
 				mapping.frontendAddresses = append(mapping.frontendAddresses, frontend.Address)
 				if frontend.RedirectTo != nil && !frontend.RedirectTo.Equal(mapping.serviceName) && !lrpRedirectServices.Has(*frontend.RedirectTo) {
-					mapping.error = fmt.Sprintf("frontend %s is already redirected to service %s", frontend.Address.StringWithProtocol(), *frontend.RedirectTo)
+					mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPFrontendConflict, Message: fmt.Sprintf("frontend %s is already redirected to service %s", frontend.Address.StringWithProtocol(), *frontend.RedirectTo)}
 				}
 				claims[frontend.Address] = append(claims[frontend.Address], mapping)
 			}
 			if len(mapping.frontends) == 0 && serviceFrontendsInitialized {
 				if _, found := servicesByName[*policy.ServiceMatcher]; found {
-					mapping.error = fmt.Sprintf("service %s has no frontend for port %d/%s", *policy.ServiceMatcher, mapping.port.Port, mapping.port.Protocol)
+					mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPPortNotFound, Message: fmt.Sprintf("service %s has no frontend for port %d/%s", *policy.ServiceMatcher, mapping.port.Port, mapping.port.Protocol)}
 				}
 			}
 		}
@@ -295,7 +317,7 @@ func (c *cclrpController) compile(
 		slices.Sort(names)
 		err := fmt.Sprintf("frontend %s is claimed by multiple CCLRPs: %s", frontend.StringWithProtocol(), strings.Join(names, ", "))
 		for _, mapping := range frontendClaims {
-			mapping.error = err
+			mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPFrontendConflict, Message: err}
 		}
 	}
 
@@ -305,8 +327,11 @@ func (c *cclrpController) compile(
 				return strings.Compare(a.StringWithProtocol(), b.StringWithProtocol())
 			})
 			plan.state.Mappings = append(plan.state.Mappings, compileCCLRPMappingStates(mapping)...)
-			if mapping.error != "" {
-				plan.state.Error = appendError(plan.state.Error, mapping.error)
+			if mapping.error != nil {
+				plan.state.Error = appendError(plan.state.Error, mapping.error.Message)
+				if !slices.Contains(plan.state.Errors, *mapping.error) {
+					plan.state.Errors = append(plan.state.Errors, *mapping.error)
+				}
 			}
 		}
 	}
@@ -315,6 +340,11 @@ func (c *cclrpController) compile(
 }
 
 func compileCCLRPMappingStates(mapping *cclrpMappingPlan) []ClusterwideLocalRedirectPolicyPortState {
+	var errorMessage string
+	var errorReason ClusterwideLocalRedirectPolicyErrorReason
+	if mapping.error != nil {
+		errorMessage, errorReason = mapping.error.Message, mapping.error.Reason
+	}
 	backends := make([]lb.L3n4Addr, len(mapping.backends))
 	families := map[bool]struct{}{}
 	for i, backend := range mapping.backends {
@@ -327,7 +357,7 @@ func compileCCLRPMappingStates(mapping *cclrpMappingPlan) []ClusterwideLocalRedi
 	if len(families) == 0 {
 		return []ClusterwideLocalRedirectPolicyPortState{{
 			Port: mapping.port.Port, TargetPort: mapping.port.TargetPort,
-			Protocol: mapping.port.Protocol, Error: mapping.error,
+			Protocol: mapping.port.Protocol, Error: errorMessage, ErrorReason: errorReason,
 		}}
 	}
 
@@ -340,7 +370,7 @@ func compileCCLRPMappingStates(mapping *cclrpMappingPlan) []ClusterwideLocalRedi
 		}
 		state := ClusterwideLocalRedirectPolicyPortState{
 			Port: mapping.port.Port, TargetPort: mapping.port.TargetPort,
-			Protocol: mapping.port.Protocol, Error: mapping.error,
+			Protocol: mapping.port.Protocol, Error: errorMessage, ErrorReason: errorReason,
 		}
 		for _, frontend := range mapping.frontendAddresses {
 			if frontend.Addr().Is6() == isIPv6 {
@@ -454,7 +484,7 @@ func (c *cclrpController) apply(wtxn writer.WriteTxn, plan *cclrpPlan, previous 
 			return fmt.Errorf("upsert pseudo service: %w", err)
 		}
 		backends := mapping.backends
-		if mapping.error != "" {
+		if mapping.error != nil {
 			backends = nil
 		}
 		backendsChanged, err := c.setBackendsIfChanged(wtxn, mapping.serviceName, backends)
@@ -476,7 +506,7 @@ func (c *cclrpController) apply(wtxn writer.WriteTxn, plan *cclrpPlan, previous 
 				}
 			}
 			var frontends []lb.FrontendParams
-			if len(backends) > 0 && mapping.error == "" {
+			if len(backends) > 0 && mapping.error == nil {
 				address := lb.NewL3n4Addr(mapping.port.Protocol, cmtypes.AddrClusterFrom(*plan.policy.AddressMatcher, 0), mapping.port.Port, lb.ScopeExternal)
 				frontends = append(frontends, lb.FrontendParams{
 					Address:     address,
@@ -495,7 +525,7 @@ func (c *cclrpController) apply(wtxn writer.WriteTxn, plan *cclrpPlan, previous 
 		matching := map[lb.L3n4Addr]struct{}{}
 		for _, frontend := range mapping.frontends {
 			matching[frontend.Address] = struct{}{}
-			if mapping.error != "" || len(backends) == 0 {
+			if mapping.error != nil || len(backends) == 0 {
 				if frontend.RedirectTo != nil && frontend.RedirectTo.Equal(mapping.serviceName) {
 					c.p.Writer.SetRedirectTo(wtxn, frontend, nil)
 				}
