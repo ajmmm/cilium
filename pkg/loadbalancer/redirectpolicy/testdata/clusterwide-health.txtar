@@ -5,14 +5,27 @@ hive start
 k8s/add first-policy.yaml second-policy.yaml
 db/cmp clusterwide-lrp-state both-errors.table
 * cclrp/health-cmp both-errors.expected
+metrics --out=metrics.actual ^cilium_clusterwide_redirect_
+cmp metrics.actual metrics-both.expected
 
 k8s/add first-service.yaml
 db/cmp clusterwide-lrp-state second-error.table
 * cclrp/health-cmp second-error.expected
+metrics --out=metrics.actual ^cilium_clusterwide_redirect_
+cmp metrics.actual metrics-second.expected
 
 k8s/delete second-policy.yaml
 db/cmp clusterwide-lrp-state recovered.table
 * cclrp/health-cmp recovered.expected
+metrics --out=metrics.actual ^cilium_clusterwide_redirect_
+cmp metrics.actual metrics-recovered.expected
+
+# Reintroducing the failure counts a new error episode.
+k8s/add second-policy.yaml
+db/cmp clusterwide-lrp-state second-error.table
+* cclrp/health-cmp second-error.expected
+metrics --out=metrics.actual ^cilium_clusterwide_redirect_
+cmp metrics.actual metrics-failed-again.expected
 
 -- first-policy.yaml --
 apiVersion: cilium.io/v2alpha1
@@ -48,6 +61,9 @@ spec:
   - port: 80
     targetPort: 8080
     protocol: TCP
+  - port: 81
+    targetPort: 8081
+    protocol: TCP
 -- first-service.yaml --
 apiVersion: v1
 kind: Service
@@ -66,11 +82,11 @@ spec:
 -- both-errors.table --
 Name     BackendNamespace   Matcher                Mappings
 first    test               service=test/first     80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/first not found
-second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
+second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found; 81->8081/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
 -- second-error.table --
 Name     BackendNamespace   Matcher                Mappings
 first    test               service=test/first     80->8080/TCP IPv4 frontends=[10.96.0.80:80/TCP] backends=[] error=
-second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
+second   test               service=test/second    80->8080/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found; 81->8081/TCP unknown-family frontends=[] eligible-backends=[] error=service test/second not found
 -- recovered.table --
 Name     BackendNamespace   Matcher                Mappings
 first    test               service=test/first     80->8080/TCP IPv4 frontends=[10.96.0.80:80/TCP] backends=[] error=
@@ -84,3 +100,39 @@ policy second: service test/second not found
 -- recovered.expected --
 OK
 
+-- metrics-both.expected --
+Metric                                             Labels                     Value
+cilium_clusterwide_redirect_policies                                          2.000000
+cilium_clusterwide_redirect_policies_with_errors                              2.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found   2.000000
+cilium_clusterwide_redirect_policy_errors_total                               2.000000
+-- metrics-second.expected --
+Metric                                             Labels                     Value
+cilium_clusterwide_redirect_policies                                          2.000000
+cilium_clusterwide_redirect_policies_with_errors                              1.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found   1.000000
+cilium_clusterwide_redirect_policy_errors_total                               2.000000
+-- metrics-recovered.expected --
+Metric                                             Labels                     Value
+cilium_clusterwide_redirect_policies                                          1.000000
+cilium_clusterwide_redirect_policies_with_errors                              0.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found   0.000000
+cilium_clusterwide_redirect_policy_errors_total                               2.000000
+-- metrics-failed-again.expected --
+Metric                                             Labels                     Value
+cilium_clusterwide_redirect_policies                                          2.000000
+cilium_clusterwide_redirect_policies_with_errors                              1.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found   1.000000
+cilium_clusterwide_redirect_policy_errors_total                               3.000000

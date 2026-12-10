@@ -61,15 +61,33 @@ type ClusterwideLocalRedirectPolicyState struct {
 	ServiceMatcher   *lb.ServiceName
 	Mappings         []ClusterwideLocalRedirectPolicyPortState
 	Error            string
+	Errors           []ClusterwideLocalRedirectPolicyError
 }
 
+type ClusterwideLocalRedirectPolicyErrorReason string
+
+const (
+	ClusterwideLRPServiceNotFound  ClusterwideLocalRedirectPolicyErrorReason = "service_not_found"
+	ClusterwideLRPPortNotFound     ClusterwideLocalRedirectPolicyErrorReason = "port_not_found"
+	ClusterwideLRPFrontendConflict ClusterwideLocalRedirectPolicyErrorReason = "frontend_conflict"
+	ClusterwideLRPApplyFailed      ClusterwideLocalRedirectPolicyErrorReason = "apply_failed"
+)
+
+type ClusterwideLocalRedirectPolicyError struct {
+	Reason  ClusterwideLocalRedirectPolicyErrorReason
+	Message string
+}
+
+func (err ClusterwideLocalRedirectPolicyError) Error() string { return err.Message }
+
 type ClusterwideLocalRedirectPolicyPortState struct {
-	Port       uint16
-	TargetPort uint16
-	Protocol   lb.L4Type
-	Frontends  []lb.L3n4Addr
-	Backends   []lb.L3n4Addr
-	Error      string
+	Port        uint16
+	TargetPort  uint16
+	Protocol    lb.L4Type
+	Frontends   []lb.L3n4Addr
+	Backends    []lb.L3n4Addr
+	Error       string
+	ErrorReason ClusterwideLocalRedirectPolicyErrorReason
 }
 
 func (state *ClusterwideLocalRedirectPolicyState) TableHeader() []string {
