@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -218,6 +219,7 @@ func (c *lrpController) processRedirectPolicy(wtxn writer.WriteTxn, lrpID lb.Ser
 	// We reprocess this policy when any of its inputs change (watch channel closes).
 	ws := statedb.NewWatchSet()
 	ws.Add(watch)
+	owner := localSkipLBOwner(lrp.ID)
 
 	cleanup := func(wtxn writer.WriteTxn) {
 		// Unset the redirect on all frontends.
@@ -234,10 +236,11 @@ func (c *lrpController) processRedirectPolicy(wtxn writer.WriteTxn, lrpID lb.Ser
 		c.p.Writer.DeleteServiceAndFrontends(wtxn, toName)
 
 		// Clear the SkipLBs. Note that they're only deleted when the endpoint goes away.
-		for dsl := range c.p.DesiredSkipLB.All(wtxn) {
-			if dsl.LRPID == lrpID && dsl.SkipRedirectForFrontends != nil {
+		for dsl := range c.p.DesiredSkipLB.List(wtxn, desiredSkipLBOwnerIndex.Query(owner)) {
+			if _, found := dsl.SkipRedirectForFrontends[owner]; found {
 				dsl = dsl.clone()
-				dsl.SkipRedirectForFrontends = nil
+				dsl.SkipRedirectForFrontends = maps.Clone(dsl.SkipRedirectForFrontends)
+				delete(dsl.SkipRedirectForFrontends, owner)
 				dsl.Status = reconciler.StatusPending()
 				c.p.DesiredSkipLB.Insert(wtxn, dsl)
 			}
@@ -609,14 +612,13 @@ func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet,
 	// reconcile immediately, or we may see LRP & pod first and thus have to wait for the EndpointManager
 	// callback before reconciling.
 	if c.p.NetNSCookieSupport() {
-		existingSkipLBs, watch := c.p.DesiredSkipLB.ListWatch(wtxn, desiredSkipLBLRPIndex.Query(lrp.ID))
+		owner := localSkipLBOwner(lrp.ID)
+		existingSkipLBs, watch := c.p.DesiredSkipLB.ListWatch(wtxn, desiredSkipLBOwnerIndex.Query(owner))
 		ws.Add(watch)
 
 		orphans := sets.New[string]()
 		for dsl := range existingSkipLBs {
-			if dsl.SkipRedirectForFrontends != nil {
-				orphans.Insert(dsl.PodNamespacedName)
-			}
+			orphans.Insert(dsl.PodNamespacedName)
 		}
 
 		for _, podInfo := range pods {
@@ -626,30 +628,35 @@ func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet,
 			ws.Add(watch)
 
 			if !lrp.SkipRedirectFromBackend {
-				if !found || len(skiplb.SkipRedirectForFrontends) == 0 {
+				if !found {
+					continue
+				}
+				if _, exists := skiplb.SkipRedirectForFrontends[owner]; !exists {
 					// Nothing to do.
 					continue
 				}
 			}
 
-			toName := lrp.RedirectServiceName()
 			if found {
 				skiplb = skiplb.clone()
 			} else {
-				skiplb = newDesiredSkipLB(lrp.ID, podInfo.namespacedName)
+				skiplb = newDesiredSkipLB(podInfo.namespacedName)
 			}
 
 			newRedirects := maps.Clone(skiplb.SkipRedirectForFrontends)
 			if newRedirects == nil {
-				newRedirects = map[lb.ServiceName][]lb.L3n4Addr{}
+				newRedirects = map[skipLBOwner][]lb.L3n4Addr{}
 			}
-			newRedirects[toName] = c.frontendsToSkip(wtxn, ws, lrp)
+			if lrp.SkipRedirectFromBackend {
+				newRedirects[owner] = c.frontendsToSkip(wtxn, ws, lrp)
+			} else {
+				delete(newRedirects, owner)
+			}
 
 			if skipRedirectsEqual(skiplb.SkipRedirectForFrontends, newRedirects) {
 				continue
 			}
 
-			skiplb.LRPID = lrp.ID
 			skiplb.SkipRedirectForFrontends = newRedirects
 			if skiplb.NetnsCookie != nil {
 				skiplb.Status = reconciler.StatusPending()
@@ -661,7 +668,8 @@ func (c *lrpController) updateSkipLB(wtxn writer.WriteTxn, ws *statedb.WatchSet,
 			dsl, _, found := c.p.DesiredSkipLB.Get(wtxn, desiredSkipLBPodIndex.Query(podName))
 			if found {
 				dsl = dsl.clone()
-				dsl.SkipRedirectForFrontends = nil
+				dsl.SkipRedirectForFrontends = maps.Clone(dsl.SkipRedirectForFrontends)
+				delete(dsl.SkipRedirectForFrontends, owner)
 				dsl.Status = reconciler.StatusPending()
 				c.p.DesiredSkipLB.Insert(wtxn, dsl)
 			}

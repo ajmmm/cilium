@@ -41,11 +41,42 @@ retry {
   cmp skiplbmap.actual skiplbmap.expected
 }
 
-# Turn off the redirect. The SkipLB map entry should be removed.
+# Each policy owns its contribution to the same pod's skip state.
+db/cmp desired-skiplbmap skiplbmap-owners.table
+
+# Disable IPv4 and retain IPv6, then restore IPv4.
 cp lrp.yaml lrp-noredirect.yaml
 replace 'skipRedirectFromBackend: true' 'skipRedirectFromBackend: false' lrp-noredirect.yaml
+k8s/update lrp-noredirect.yaml
+db/cmp desired-skiplbmap skiplbmap-ipv6.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap-ipv6.expected
+}
+k8s/update lrp.yaml
+db/cmp desired-skiplbmap skiplbmap-owners.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap.expected
+}
+
+# Disable IPv6 and retain IPv4, then restore IPv6.
 cp lrp-ipv6.yaml lrp-ipv6-noredirect.yaml
 replace 'skipRedirectFromBackend: true' 'skipRedirectFromBackend: false' lrp-ipv6-noredirect.yaml
+k8s/update lrp-ipv6-noredirect.yaml
+db/cmp desired-skiplbmap skiplbmap-ipv4.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap-ipv4.expected
+}
+k8s/update lrp-ipv6.yaml
+db/cmp desired-skiplbmap skiplbmap-owners.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap.expected
+}
+
+# Turn off the redirect. The SkipLB map entry should be removed.
 k8s/update lrp-noredirect.yaml lrp-ipv6-noredirect.yaml
 
 # Compare SkipLB map (should be empty now)
@@ -126,6 +157,30 @@ retry {
   lb/maps-empty
 }
 
+### Case 3: deleting one policy preserves the other policy's entries
+
+db/insert desired-skiplbmap pod-cookie.yaml
+k8s/add pod.yaml lrp.yaml lrp-ipv6.yaml
+db/cmp desired-skiplbmap skiplbmap-owners.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap.expected
+}
+k8s/delete lrp.yaml
+db/cmp desired-skiplbmap skiplbmap-ipv6.table
+retry {
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap-ipv6.expected
+}
+k8s/delete lrp-ipv6.yaml pod.yaml
+db/delete desired-skiplbmap pod-cookie.yaml
+retry {
+  db/empty frontends localredirectpolicies services desired-skiplbmap
+  skiplbmap skiplbmap.actual
+  cmp skiplbmap.actual skiplbmap.empty
+  lb/maps-empty
+}
+
 ###
 
 -- pod-cookie.yaml --
@@ -145,9 +200,25 @@ test/lrp-pod   169.254.169.255:8080/TCP, [1001::1]:8080/TCP  12345        Done
 Pod            SkipRedirects                                 NetnsCookie  Status
 test/lrp-pod   169.254.169.255:8080/TCP, [1001::1]:8080/TCP  <unset>
 
+-- skiplbmap-owners.table --
+Pod            Owners                                      SkipRedirects
+test/lrp-pod   lrp/test/lrp-addr, lrp/test/lrp-addr-ipv6   169.254.169.255:8080/TCP, [1001::1]:8080/TCP
+
+-- skiplbmap-ipv4.table --
+Pod            Owners                   SkipRedirects
+test/lrp-pod   lrp/test/lrp-addr        169.254.169.255:8080/TCP
+
+-- skiplbmap-ipv6.table --
+Pod            Owners                   SkipRedirects
+test/lrp-pod   lrp/test/lrp-addr-ipv6   [1001::1]:8080/TCP
+
 -- skiplbmap.expected --
 COOKIE=12345 IP=1001::1 PORT=8080 PROTO=6
 COOKIE=12345 IP=169.254.169.255 PORT=8080 PROTO=6
+-- skiplbmap-ipv4.expected --
+COOKIE=12345 IP=169.254.169.255 PORT=8080 PROTO=6
+-- skiplbmap-ipv6.expected --
+COOKIE=12345 IP=1001::1 PORT=8080 PROTO=6
 -- skiplbmap.empty --
 -- services-before.table --
 Name                          Source

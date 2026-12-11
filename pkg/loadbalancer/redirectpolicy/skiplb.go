@@ -95,7 +95,15 @@ func registerSkipLBReconciler(p skiplbParams, rp reconciler.Params) {
 	)
 }
 
-func skipRedirectsEqual(a, b map[loadbalancer.ServiceName][]loadbalancer.L3n4Addr) bool {
+// skipLBOwner identifies a policy independently of its pseudo-services.
+// Kubernetes names cannot contain '/', so the kind and name components are unambiguous.
+type skipLBOwner string
+
+func localSkipLBOwner(name loadbalancer.ServiceName) skipLBOwner {
+	return skipLBOwner("lrp/" + name.String())
+}
+
+func skipRedirectsEqual(a, b map[skipLBOwner][]loadbalancer.L3n4Addr) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -113,25 +121,23 @@ func skipRedirectsEqual(a, b map[loadbalancer.ServiceName][]loadbalancer.L3n4Add
 
 type desiredSkipLB struct {
 	PodNamespacedName        string
-	LRPID                    loadbalancer.ServiceName
-	SkipRedirectForFrontends map[loadbalancer.ServiceName][]loadbalancer.L3n4Addr
+	SkipRedirectForFrontends map[skipLBOwner][]loadbalancer.L3n4Addr
 	ReconciledAddrs          sets.Set[loadbalancer.L3n4Addr]
 	NetnsCookie              *uint64
 	Status                   reconciler.Status
 }
 
-func newDesiredSkipLB(lrpID loadbalancer.ServiceName, pod string) *desiredSkipLB {
+func newDesiredSkipLB(pod string) *desiredSkipLB {
 	return &desiredSkipLB{
 		PodNamespacedName:        pod,
-		LRPID:                    lrpID,
-		SkipRedirectForFrontends: map[loadbalancer.ServiceName][]loadbalancer.L3n4Addr{},
+		SkipRedirectForFrontends: map[skipLBOwner][]loadbalancer.L3n4Addr{},
 	}
 }
 
 func (dsl *desiredSkipLB) TableHeader() []string {
 	return []string{
 		"Pod",
-		"LocalRedirectPolicy",
+		"Owners",
 		"SkipRedirects",
 		"NetnsCookie",
 		"Status",
@@ -144,17 +150,19 @@ func (dsl *desiredSkipLB) TableRow() []string {
 	if dsl.NetnsCookie != nil {
 		cookie = strconv.FormatUint(*dsl.NetnsCookie, 10)
 	}
-	var skipRedirects []string
-	for _, addrs := range dsl.SkipRedirectForFrontends {
+	var owners, skipRedirects []string
+	for owner, addrs := range dsl.SkipRedirectForFrontends {
+		owners = append(owners, string(owner))
 		for _, addr := range addrs {
 			skipRedirects = append(skipRedirects, addr.StringWithProtocol())
 		}
 	}
+	sort.Strings(owners)
 	sort.Strings(skipRedirects)
 
 	return []string{
 		dsl.PodNamespacedName,
-		dsl.LRPID.String(),
+		strings.Join(owners, ", "),
 		strings.Join(skipRedirects, ", "),
 		cookie,
 		dsl.Status.Kind.String(),
@@ -177,12 +185,19 @@ var (
 		FromString: index.FromString,
 		Unique:     true,
 	}
-	desiredSkipLBLRPIndex = statedb.Index[*desiredSkipLB, loadbalancer.ServiceName]{
-		Name: "lrp-id",
+	desiredSkipLBOwnerIndex = statedb.Index[*desiredSkipLB, skipLBOwner]{
+		Name: "owner",
 		FromObject: func(obj *desiredSkipLB) index.KeySet {
-			return index.NewKeySet(index.String(obj.LRPID.String()))
+			keys := make([]index.Key, 0, len(obj.SkipRedirectForFrontends))
+			for owner := range obj.SkipRedirectForFrontends {
+				keys = append(keys, index.String(string(owner)))
+			}
+			if len(keys) == 0 {
+				return index.EmptyKeySet
+			}
+			return index.NewKeySet(keys[0], keys[1:]...)
 		},
-		FromKey:    index.Stringer[loadbalancer.ServiceName],
+		FromKey:    func(owner skipLBOwner) index.Key { return index.String(string(owner)) },
 		FromString: index.FromString,
 		Unique:     false,
 	}
@@ -193,7 +208,7 @@ func newDesiredSkipLBTable(db *statedb.DB) (statedb.RWTable[*desiredSkipLB], err
 		db,
 		"desired-skiplbmap",
 		desiredSkipLBPodIndex,
-		desiredSkipLBLRPIndex,
+		desiredSkipLBOwnerIndex,
 	)
 }
 
@@ -404,9 +419,12 @@ func (sub *skiplbEndpointSubscriber) EndpointCreated(ep *endpoint.Endpoint) {
 	if old, _, found := sub.desiredSkipLB.Get(wtxn, desiredSkipLBPodIndex.Query(ep.GetK8sNamespaceAndPodName())); found {
 		dsl = old.clone()
 	} else {
-		dsl = newDesiredSkipLB(loadbalancer.ServiceName{}, ep.GetK8sNamespaceAndPodName())
+		dsl = newDesiredSkipLB(ep.GetK8sNamespaceAndPodName())
 	}
 	dsl.NetnsCookie = &cookie
+	if len(dsl.SkipRedirectForFrontends) > 0 {
+		dsl.Status = reconciler.StatusPending()
+	}
 	sub.desiredSkipLB.Insert(wtxn, dsl)
 }
 
@@ -420,7 +438,7 @@ func (sub *skiplbEndpointSubscriber) EndpointDeleted(ep *endpoint.Endpoint, conf
 	defer wtxn.Commit()
 	sub.desiredSkipLB.Delete(
 		wtxn,
-		newDesiredSkipLB(loadbalancer.ServiceName{}, ep.GetK8sNamespaceAndPodName()),
+		newDesiredSkipLB(ep.GetK8sNamespaceAndPodName()),
 	)
 }
 

@@ -129,7 +129,7 @@ func TestSkipLBPruneMigratesLegacyAnyEntries(t *testing.T) {
 	}
 	desired := &desiredSkipLB{
 		NetnsCookie:              new(cookie),
-		SkipRedirectForFrontends: map[loadbalancer.ServiceName][]loadbalancer.L3n4Addr{{}: addrs},
+		SkipRedirectForFrontends: map[skipLBOwner][]loadbalancer.L3n4Addr{"lrp/test/example": addrs},
 	}
 	objs := func(yield func(*desiredSkipLB, statedb.Revision) bool) {
 		yield(desired, 0)
@@ -164,8 +164,8 @@ func TestSkipLBPruneKeepsLegacyEntryWhenAliasInsertFails(t *testing.T) {
 	m.ipv4[legacy] = struct{}{}
 	desired := &desiredSkipLB{
 		NetnsCookie: new(cookie),
-		SkipRedirectForFrontends: map[loadbalancer.ServiceName][]loadbalancer.L3n4Addr{
-			{}: {loadbalancer.NewL3n4Addr(loadbalancer.TCP, types.MustParseAddrCluster(v4.String()), port, loadbalancer.ScopeExternal)},
+		SkipRedirectForFrontends: map[skipLBOwner][]loadbalancer.L3n4Addr{
+			"lrp/test/example": {loadbalancer.NewL3n4Addr(loadbalancer.TCP, types.MustParseAddrCluster(v4.String()), port, loadbalancer.ScopeExternal)},
 		},
 	}
 	objs := func(yield func(*desiredSkipLB, statedb.Revision) bool) { yield(desired, 0) }
