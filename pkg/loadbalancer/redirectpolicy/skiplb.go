@@ -407,6 +407,9 @@ func (sub *skiplbEndpointSubscriber) EndpointCreated(ep *endpoint.Endpoint) {
 		dsl = newDesiredSkipLB(loadbalancer.ServiceName{}, ep.GetK8sNamespaceAndPodName())
 	}
 	dsl.NetnsCookie = &cookie
+	if len(dsl.SkipRedirectForFrontends) > 0 {
+		dsl.Status = reconciler.StatusPending()
+	}
 	sub.desiredSkipLB.Insert(wtxn, dsl)
 }
 
