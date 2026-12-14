@@ -103,6 +103,10 @@ func localSkipLBOwner(name loadbalancer.ServiceName) skipLBOwner {
 	return skipLBOwner("lrp/" + name.String())
 }
 
+func clusterwideSkipLBOwner(name string) skipLBOwner {
+	return skipLBOwner("clusterwidelrp/" + name)
+}
+
 func skipRedirectsEqual(a, b map[skipLBOwner][]loadbalancer.L3n4Addr) bool {
 	if len(a) != len(b) {
 		return false

@@ -21,6 +21,7 @@ import (
 	"github.com/cilium/hive/cell"
 	"github.com/cilium/hive/job"
 	"github.com/cilium/statedb"
+	"github.com/cilium/statedb/reconciler"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	cmtypes "github.com/cilium/cilium/pkg/clustermesh/types"
@@ -29,6 +30,7 @@ import (
 	k8sUtils "github.com/cilium/cilium/pkg/k8s/utils"
 	ciliumLabels "github.com/cilium/cilium/pkg/labels"
 	lb "github.com/cilium/cilium/pkg/loadbalancer"
+	"github.com/cilium/cilium/pkg/loadbalancer/reflectors"
 	"github.com/cilium/cilium/pkg/loadbalancer/writer"
 	"github.com/cilium/cilium/pkg/logging/logfields"
 	policytypes "github.com/cilium/cilium/pkg/policy/types"
@@ -38,18 +40,21 @@ import (
 type cclrpControllerParams struct {
 	cell.In
 
-	Config   Config
-	Log      *slog.Logger
-	DB       *statedb.DB
-	Policies statedb.Table[*ClusterwideLocalRedirectPolicy]
-	States   statedb.RWTable[*ClusterwideLocalRedirectPolicyState]
-	Pods     statedb.Table[k8sTables.LocalPod]
-	Writer   *writer.Writer
-	Metrics  *clusterwideLRPMetrics
+	Config             Config
+	Log                *slog.Logger
+	DB                 *statedb.DB
+	Policies           statedb.Table[*ClusterwideLocalRedirectPolicy]
+	States             statedb.RWTable[*ClusterwideLocalRedirectPolicyState]
+	SkipLB             statedb.RWTable[*desiredSkipLB]
+	Pods               statedb.Table[k8sTables.LocalPod]
+	Writer             *writer.Writer
+	Metrics            *clusterwideLRPMetrics
+	NetNSCookieSupport reflectors.HaveNetNSCookieSupport
 }
 
 type cclrpController struct {
-	p cclrpControllerParams
+	p          cclrpControllerParams
+	skipLBInit func(statedb.WriteTxn)
 }
 
 func newCCLRPController(params cclrpControllerParams) *cclrpController {
@@ -58,6 +63,9 @@ func newCCLRPController(params cclrpControllerParams) *cclrpController {
 
 func registerCCLRPController(g job.Group, controller *cclrpController) {
 	if controller.p.Config.IsEnabled() {
+		wtxn := controller.p.DB.WriteTxn(controller.p.SkipLB)
+		controller.skipLBInit = controller.p.SkipLB.RegisterInitializer(wtxn, "clusterwide-lrp-controller")
+		wtxn.Commit()
 		g.Add(job.OneShot("clusterwide-lrp-controller", controller.run))
 	}
 }
@@ -73,7 +81,7 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 
 	lastHealthError := ""
 	for {
-		wtxn := c.p.Writer.WriteTxn(c.p.States)
+		wtxn := c.p.Writer.WriteTxn(c.p.States, c.p.SkipLB)
 		watchSet := statedb.NewWatchSet()
 
 		policies, policiesWatch := c.p.Policies.AllWatch(wtxn)
@@ -84,6 +92,10 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 		watchSet.Add(servicesWatch)
 		frontends, frontendsWatch := c.p.Writer.Frontends().AllWatch(wtxn)
 		watchSet.Add(frontendsWatch)
+		// Endpoint lifecycle events and SkipLB reconciliation can change the
+		// shared rows without changing any of the policy inputs above.
+		_, skipLBWatch := c.p.SkipLB.AllWatch(wtxn)
+		watchSet.Add(skipLBWatch)
 
 		policiesInitialized, policiesInitWatch := c.p.Policies.Initialized(wtxn)
 		podsInitialized, podsInitWatch := c.p.Pods.Initialized(wtxn)
@@ -132,6 +144,7 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 					logfields.Name, plan.policy.Name,
 					logfields.Error, err)
 			}
+			c.updateSkipLB(wtxn, plan, podList)
 			if plan.state.Error != "" {
 				policiesWithErrors++
 				reasons := sets.New[ClusterwideLocalRedirectPolicyErrorReason]()
@@ -170,6 +183,7 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 					c.p.Log.Error("Failed to clean up CCLRP", logfields.Name, state.Name, logfields.Error, err)
 					continue
 				}
+				c.removeSkipLBOwner(wtxn, clusterwideSkipLBOwner(state.Name))
 				c.p.States.Delete(wtxn, state)
 			}
 		}
@@ -177,6 +191,10 @@ func (c *cclrpController) run(ctx context.Context, health cell.Health) error {
 		if stateInit != nil && policiesInitialized && podsInitialized && frontendsInitialized {
 			stateInit(wtxn)
 			stateInit = nil
+		}
+		if c.skipLBInit != nil && policiesInitialized && podsInitialized && frontendsInitialized {
+			c.skipLBInit(wtxn)
+			c.skipLBInit = nil
 		}
 		wtxn.Commit()
 		c.p.Metrics.Policies.Set(float64(len(plans)))
@@ -306,6 +324,9 @@ func (c *cclrpController) compile(
 
 	for _, plan := range plans {
 		for _, mapping := range plan.mappings {
+			if !c.p.NetNSCookieSupport() {
+				mapping.error = &ClusterwideLocalRedirectPolicyError{Reason: ClusterwideLRPSkipLBUnsupported, Message: "network namespace cookies are unavailable; CCLRP loop prevention requires kernel support"}
+			}
 			slices.SortFunc(mapping.frontendAddresses, func(a, b lb.L3n4Addr) int {
 				return strings.Compare(a.StringWithProtocol(), b.StringWithProtocol())
 			})
@@ -522,6 +543,99 @@ func (c *cclrpController) apply(wtxn writer.WriteTxn, plan *cclrpPlan, previous 
 		}
 	}
 	return nil
+}
+
+// updateSkipLB records only frontends that this policy currently redirects and
+// only for selected pods with a backend address in the frontend's family.
+func (c *cclrpController) updateSkipLB(wtxn writer.WriteTxn, plan *cclrpPlan, pods []k8sTables.LocalPod) {
+	owner := clusterwideSkipLBOwner(plan.policy.Name)
+	desired := make(map[string]sets.Set[lb.L3n4Addr])
+	for _, mapping := range plan.mappings {
+		if mapping.error != nil {
+			continue
+		}
+		backendIPs := sets.New[netip.Addr]()
+		for _, backend := range mapping.backends {
+			backendIPs.Insert(backend.Address.Addr())
+		}
+		for _, address := range mapping.frontendAddresses {
+			frontend, _, found := c.p.Writer.Frontends().Get(wtxn, lb.FrontendByAddress(address))
+			if !found {
+				continue
+			}
+			if plan.policy.AddressMatcher != nil {
+				if frontend.Type != lb.SVCTypeLocalRedirect || !frontend.ServiceName.Equal(mapping.serviceName) {
+					continue
+				}
+			} else if frontend.RedirectTo == nil || !frontend.RedirectTo.Equal(mapping.serviceName) {
+				continue
+			}
+			for _, pod := range pods {
+				if pod.Namespace != plan.policy.BackendNamespace ||
+					k8sUtils.GetLatestPodReadiness(pod.Status) != slim_corev1.ConditionTrue ||
+					!policytypes.Matches(plan.policy.LocalEndpointSelector, ciliumLabels.K8sSet(pod.Labels)) {
+					continue
+				}
+				for _, ip := range localPodIPs(pod) {
+					if ip.Is6() != address.Addr().Is6() || !backendIPs.Has(ip) {
+						continue
+					}
+					name := pod.Namespace + "/" + pod.Name
+					if desired[name] == nil {
+						desired[name] = sets.New[lb.L3n4Addr]()
+					}
+					desired[name].Insert(address)
+					break
+				}
+			}
+		}
+	}
+
+	for row := range c.p.SkipLB.List(wtxn, desiredSkipLBOwnerIndex.Query(owner)) {
+		if _, found := desired[row.PodNamespacedName]; !found {
+			c.deleteSkipLBContribution(wtxn, row, owner)
+		}
+	}
+	for podName, addresses := range desired {
+		row, _, found := c.p.SkipLB.Get(wtxn, desiredSkipLBPodIndex.Query(podName))
+		if found {
+			row = row.clone()
+		} else {
+			row = newDesiredSkipLB(podName)
+		}
+		frontends := addresses.UnsortedList()
+		slices.SortFunc(frontends, func(a, b lb.L3n4Addr) int {
+			return strings.Compare(a.StringWithProtocol(), b.StringWithProtocol())
+		})
+		if slices.Equal(row.SkipRedirectForFrontends[owner], frontends) {
+			continue
+		}
+		row.SkipRedirectForFrontends = maps.Clone(row.SkipRedirectForFrontends)
+		if row.SkipRedirectForFrontends == nil {
+			row.SkipRedirectForFrontends = make(map[skipLBOwner][]lb.L3n4Addr)
+		}
+		row.SkipRedirectForFrontends[owner] = frontends
+		if row.NetnsCookie != nil {
+			row.Status = reconciler.StatusPending()
+		}
+		c.p.SkipLB.Insert(wtxn, row)
+	}
+}
+
+func (c *cclrpController) removeSkipLBOwner(wtxn writer.WriteTxn, owner skipLBOwner) {
+	for row := range c.p.SkipLB.List(wtxn, desiredSkipLBOwnerIndex.Query(owner)) {
+		c.deleteSkipLBContribution(wtxn, row, owner)
+	}
+}
+
+func (c *cclrpController) deleteSkipLBContribution(wtxn writer.WriteTxn, row *desiredSkipLB, owner skipLBOwner) {
+	row = row.clone()
+	row.SkipRedirectForFrontends = maps.Clone(row.SkipRedirectForFrontends)
+	delete(row.SkipRedirectForFrontends, owner)
+	if row.NetnsCookie != nil {
+		row.Status = reconciler.StatusPending()
+	}
+	c.p.SkipLB.Insert(wtxn, row)
 }
 
 func matchesCCLRPPort(frontend *lb.Frontend, port clusterwideLocalRedirectPort) bool {

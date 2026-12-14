@@ -3,17 +3,81 @@
 
 hive start
 
+db/insert desired-skiplbmap local-cookie.yaml
 k8s/add metadata-policy.yaml metadata-proxy-local.yaml metadata-proxy-remote.yaml
 
 db/cmp clusterwide-lrps table-clusterwidelrps.table
 db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
 db/cmp frontends table-frontends.table
+db/cmp desired-skiplbmap skip-metadata.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-metadata.expected
+}
 lb/maps-dump lbmaps-cloud.actual
 * cmp lbmaps-cloud.actual lbmaps-cloud.expected
 
 lrp/clusterwide-list cclrp.actual
 cmp cclrp.actual cclrp.expected
 
+# Endpoint deletion and recreation can replace the shared row without changing
+# the Pod or frontend. The policy must restore its SkipLB contribution.
+db/delete desired-skiplbmap local-cookie.yaml
+db/cmp desired-skiplbmap skip-metadata.table
+db/insert desired-skiplbmap local-cookie.yaml
+db/cmp desired-skiplbmap skip-metadata.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-metadata.expected
+}
+
+# A second policy selecting the same pod keeps an independent contribution.
+k8s/add second-policy.yaml
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-both.expected
+}
+k8s/delete metadata-policy.yaml
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-second.expected
+}
+k8s/delete second-policy.yaml
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-empty.expected
+}
+
+-- local-cookie.yaml --
+podnamespacedname: kube-system/metadata-proxy-local
+netnscookie: 12345
+-- skip-metadata.table --
+Pod                               Owners                           SkipRedirects
+kube-system/metadata-proxy-local  clusterwidelrp/cloud-metadata    169.254.169.254:80/TCP
+-- skip-metadata.expected --
+COOKIE=12345 IP=169.254.169.254 PORT=80 PROTO=6
+-- skip-both.expected --
+COOKIE=12345 IP=169.254.169.253 PORT=80 PROTO=6
+COOKIE=12345 IP=169.254.169.254 PORT=80 PROTO=6
+-- skip-second.expected --
+COOKIE=12345 IP=169.254.169.253 PORT=80 PROTO=6
+-- skip-empty.expected --
+-- second-policy.yaml --
+apiVersion: cilium.io/v2alpha1
+kind: CiliumClusterwideLocalRedirectPolicy
+metadata:
+  name: second-metadata
+spec:
+  addressMatcher:
+    ip: 169.254.169.253
+  backendNamespace: kube-system
+  localEndpointSelector:
+    matchLabels:
+      app: metadata-proxy
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP
 -- metadata-policy.yaml --
 apiVersion: cilium.io/v2alpha1
 kind: CiliumClusterwideLocalRedirectPolicy

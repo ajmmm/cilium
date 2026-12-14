@@ -21,6 +21,7 @@ var clusterwideLRPErrorReasons = []ClusterwideLocalRedirectPolicyErrorReason{
 	ClusterwideLRPPortNotFound,
 	ClusterwideLRPFrontendConflict,
 	ClusterwideLRPApplyFailed,
+	ClusterwideLRPSkipLBUnsupported,
 }
 
 func newClusterwideLRPMetrics() *clusterwideLRPMetrics {

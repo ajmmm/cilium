@@ -67,10 +67,11 @@ type ClusterwideLocalRedirectPolicyState struct {
 type ClusterwideLocalRedirectPolicyErrorReason string
 
 const (
-	ClusterwideLRPServiceNotFound  ClusterwideLocalRedirectPolicyErrorReason = "service_not_found"
-	ClusterwideLRPPortNotFound     ClusterwideLocalRedirectPolicyErrorReason = "port_not_found"
-	ClusterwideLRPFrontendConflict ClusterwideLocalRedirectPolicyErrorReason = "frontend_conflict"
-	ClusterwideLRPApplyFailed      ClusterwideLocalRedirectPolicyErrorReason = "apply_failed"
+	ClusterwideLRPServiceNotFound   ClusterwideLocalRedirectPolicyErrorReason = "service_not_found"
+	ClusterwideLRPPortNotFound      ClusterwideLocalRedirectPolicyErrorReason = "port_not_found"
+	ClusterwideLRPFrontendConflict  ClusterwideLocalRedirectPolicyErrorReason = "frontend_conflict"
+	ClusterwideLRPApplyFailed       ClusterwideLocalRedirectPolicyErrorReason = "apply_failed"
+	ClusterwideLRPSkipLBUnsupported ClusterwideLocalRedirectPolicyErrorReason = "skip_lb_unsupported"
 )
 
 type ClusterwideLocalRedirectPolicyError struct {

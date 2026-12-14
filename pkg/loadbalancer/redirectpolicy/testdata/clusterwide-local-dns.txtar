@@ -3,6 +3,7 @@
 
 hive start
 
+db/insert desired-skiplbmap local-cookie.yaml
 k8s/add kube-dns.yaml kube-dns-v4.yaml kube-dns-v6.yaml nodelocal-dns-local.yaml nodelocal-dns-remote.yaml
 
 db/cmp frontends table-frontends-initial.table
@@ -18,6 +19,11 @@ k8s/add dns-policy.yaml
 db/cmp clusterwide-lrps table-clusterwidelrps.table
 db/cmp clusterwide-lrp-state table-clusterwidelrpstate.table
 db/cmp frontends table-frontends-redirected.table
+db/cmp desired-skiplbmap skip-dns.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-dns.expected
+}
 lb/maps-dump lbmaps-redirected.actual
 * cmp lbmaps-redirected.actual lbmaps-redirected.expected
 lrp/clusterwide-list cclrp-redirected.actual
@@ -37,11 +43,27 @@ k8s/delete dns-policy.yaml
 db/cmp clusterwide-lrps table-clusterwidelrps-empty.table
 db/cmp clusterwide-lrp-state table-clusterwidelrpstate-empty.table
 db/cmp frontends table-frontends-restored.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-empty.expected
+}
 lb/maps-dump lbmaps-restored.actual
 * cmp lbmaps-restored.actual lbmaps-restored.expected
 lrp/clusterwide-list cclrp-deleted.actual
 cmp cclrp-deleted.actual cclrp-empty.expected
 
+-- local-cookie.yaml --
+podnamespacedname: kube-system/node-local-dns-local
+netnscookie: 12345
+-- skip-dns.table --
+Pod                                Owners                          SkipRedirects
+kube-system/node-local-dns-local   clusterwidelrp/node-local-dns   10.96.0.10:53/TCP, 10.96.0.10:53/UDP, [fd00:10:96::10]:53/TCP, [fd00:10:96::10]:53/UDP
+-- skip-dns.expected --
+COOKIE=12345 IP=10.96.0.10 PORT=53 PROTO=17
+COOKIE=12345 IP=10.96.0.10 PORT=53 PROTO=6
+COOKIE=12345 IP=fd00:10:96::10 PORT=53 PROTO=17
+COOKIE=12345 IP=fd00:10:96::10 PORT=53 PROTO=6
+-- skip-empty.expected --
 -- kube-dns.yaml --
 apiVersion: v1
 kind: Service

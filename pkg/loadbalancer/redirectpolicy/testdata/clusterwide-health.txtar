@@ -101,38 +101,42 @@ policy second: service test/second not found
 OK
 
 -- metrics-both.expected --
-Metric                                             Labels                     Value
-cilium_clusterwide_redirect_policies                                          2.000000
-cilium_clusterwide_redirect_policies_with_errors                              2.000000
-cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
-cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
-cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
-cilium_clusterwide_redirect_policy_errors          reason=service_not_found   2.000000
-cilium_clusterwide_redirect_policy_errors_total                               2.000000
+Metric                                             Labels                       Value
+cilium_clusterwide_redirect_policies                                            2.000000
+cilium_clusterwide_redirect_policies_with_errors                                2.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed          0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict     0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found     2.000000
+cilium_clusterwide_redirect_policy_errors          reason=skip_lb_unsupported   0.000000
+cilium_clusterwide_redirect_policy_errors_total                                 2.000000
 -- metrics-second.expected --
-Metric                                             Labels                     Value
-cilium_clusterwide_redirect_policies                                          2.000000
-cilium_clusterwide_redirect_policies_with_errors                              1.000000
-cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
-cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
-cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
-cilium_clusterwide_redirect_policy_errors          reason=service_not_found   1.000000
-cilium_clusterwide_redirect_policy_errors_total                               2.000000
+Metric                                             Labels                       Value
+cilium_clusterwide_redirect_policies                                            2.000000
+cilium_clusterwide_redirect_policies_with_errors                                1.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed          0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict     0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found     1.000000
+cilium_clusterwide_redirect_policy_errors          reason=skip_lb_unsupported   0.000000
+cilium_clusterwide_redirect_policy_errors_total                                 2.000000
 -- metrics-recovered.expected --
-Metric                                             Labels                     Value
-cilium_clusterwide_redirect_policies                                          1.000000
-cilium_clusterwide_redirect_policies_with_errors                              0.000000
-cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
-cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
-cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
-cilium_clusterwide_redirect_policy_errors          reason=service_not_found   0.000000
-cilium_clusterwide_redirect_policy_errors_total                               2.000000
+Metric                                             Labels                       Value
+cilium_clusterwide_redirect_policies                                            1.000000
+cilium_clusterwide_redirect_policies_with_errors                                0.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed          0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict     0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found     0.000000
+cilium_clusterwide_redirect_policy_errors          reason=skip_lb_unsupported   0.000000
+cilium_clusterwide_redirect_policy_errors_total                                 2.000000
 -- metrics-failed-again.expected --
-Metric                                             Labels                     Value
-cilium_clusterwide_redirect_policies                                          2.000000
-cilium_clusterwide_redirect_policies_with_errors                              1.000000
-cilium_clusterwide_redirect_policy_errors          reason=apply_failed        0.000000
-cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict   0.000000
-cilium_clusterwide_redirect_policy_errors          reason=port_not_found      0.000000
-cilium_clusterwide_redirect_policy_errors          reason=service_not_found   1.000000
-cilium_clusterwide_redirect_policy_errors_total                               3.000000
+Metric                                             Labels                       Value
+cilium_clusterwide_redirect_policies                                            2.000000
+cilium_clusterwide_redirect_policies_with_errors                                1.000000
+cilium_clusterwide_redirect_policy_errors          reason=apply_failed          0.000000
+cilium_clusterwide_redirect_policy_errors          reason=frontend_conflict     0.000000
+cilium_clusterwide_redirect_policy_errors          reason=port_not_found        0.000000
+cilium_clusterwide_redirect_policy_errors          reason=service_not_found     1.000000
+cilium_clusterwide_redirect_policy_errors          reason=skip_lb_unsupported   0.000000
+cilium_clusterwide_redirect_policy_errors_total                                 3.000000
