@@ -3,11 +3,17 @@
 
 hive start
 
+db/insert desired-skiplbmap first-cookie.yaml
+db/insert desired-skiplbmap second-cookie.yaml
 k8s/add kube-dns.yaml kube-dns-v4.yaml nodelocal-dns-local.yaml
 k8s/add dns-policy.yaml
 
 db/cmp clusterwide-lrp-state cclrp-state-one-backend.table
 db/cmp frontends frontends-one-backend.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-first.expected
+}
 lb/maps-dump lbmaps-one-backend.actual
 * cmp lbmaps-one-backend.actual lbmaps-one-backend.expected
 lrp/clusterwide-list cclrp-one-backend.actual
@@ -18,6 +24,10 @@ k8s/add nodelocal-dns-second.yaml
 
 db/cmp clusterwide-lrp-state cclrp-state-two-backends.table
 db/cmp frontends frontends-two-backends.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-both.expected
+}
 lb/maps-dump lbmaps-two-backends.actual
 * cmp lbmaps-two-backends.actual lbmaps-two-backends.expected
 lrp/clusterwide-list cclrp-two-backends.actual
@@ -28,11 +38,28 @@ k8s/delete nodelocal-dns-local.yaml
 
 db/cmp clusterwide-lrp-state cclrp-state-second-backend.table
 db/cmp frontends frontends-second-backend.table
+retry {
+  skiplbmap skip.actual
+  cmp skip.actual skip-second.expected
+}
 lb/maps-dump lbmaps-second-backend.actual
 * cmp lbmaps-second-backend.actual lbmaps-second-backend.expected
 lrp/clusterwide-list cclrp-second-backend.actual
 cmp cclrp-second-backend.actual cclrp-second-backend.expected
 
+-- first-cookie.yaml --
+podnamespacedname: kube-system/node-local-dns-local
+netnscookie: 12345
+-- second-cookie.yaml --
+podnamespacedname: kube-system/node-local-dns-second
+netnscookie: 67890
+-- skip-first.expected --
+COOKIE=12345 IP=10.96.0.10 PORT=53 PROTO=6
+-- skip-both.expected --
+COOKIE=12345 IP=10.96.0.10 PORT=53 PROTO=6
+COOKIE=67890 IP=10.96.0.10 PORT=53 PROTO=6
+-- skip-second.expected --
+COOKIE=67890 IP=10.96.0.10 PORT=53 PROTO=6
 -- kube-dns.yaml --
 apiVersion: v1
 kind: Service
