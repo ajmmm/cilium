@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -18,6 +19,7 @@ import (
 
 	"github.com/cilium/cilium/pkg/k8s"
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+	ciliumv2alpha1 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
 	k8sClient "github.com/cilium/cilium/pkg/k8s/client/testutils"
 	"github.com/cilium/cilium/pkg/k8s/resource"
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
@@ -39,12 +41,35 @@ type Config struct {
 	LRPBackends                      int
 	UnmatchedLRPNamespacePods        int
 	ServiceMatcherLRPSharedNamespace bool
+	LRPComparable                    bool
+	ClusterwideServiceMatcherLRPs    int
+	ClusterwideLRPBackends           int
+	ClusterwideUnmatchedPods         int
+	ClusterwideSharedNamespace       bool
 	ReflectorWaitTime                time.Duration
 	LogLevel                         slog.Level
 	Validate                         bool
 }
 
 func RunBenchmark(cfg Config) {
+	if cfg.ServiceMatcherLRPs > 0 && cfg.ClusterwideServiceMatcherLRPs > 0 {
+		panic("CLRP and CCLRP workloads cannot be combined")
+	}
+	if cfg.ClusterwideServiceMatcherLRPs < 0 || cfg.ClusterwideServiceMatcherLRPs > cfg.Services {
+		panic("clusterwide service matcher policies must be between 0 and the number of services")
+	}
+	if cfg.ClusterwideServiceMatcherLRPs > 0 && cfg.ClusterwideLRPBackends < 1 {
+		panic("clusterwide backends must be at least 1 when clusterwide policies are enabled")
+	}
+	if cfg.ClusterwideLRPBackends < 0 || cfg.ClusterwideUnmatchedPods < 0 {
+		panic("clusterwide backend and unmatched pod counts cannot be negative")
+	}
+	if cfg.ClusterwideServiceMatcherLRPs == 0 && (cfg.ClusterwideUnmatchedPods > 0 || cfg.ClusterwideSharedNamespace) {
+		panic("clusterwide unmatched pods and shared namespace require clusterwide policies")
+	}
+	if cfg.LRPComparable && cfg.ServiceMatcherLRPs == 0 {
+		panic("comparable LRP mode requires at least one LRP")
+	}
 	if cfg.Services < 1 {
 		panic("services must be at least 1")
 	}
@@ -98,14 +123,16 @@ func RunBenchmark(cfg Config) {
 	endpoints := make(chan resource.Event[*k8s.Endpoints], 1000)
 
 	var (
-		writer   *writer.Writer
-		db       *statedb.DB
-		bo       *lbreconciler.BPFOps
-		client   *k8sClient.FakeClientset
-		podTable statedb.Table[k8sTables.LocalPod]
-		lrpTable statedb.Table[*redirectpolicy.LocalRedirectPolicy]
+		writer      *writer.Writer
+		db          *statedb.DB
+		bo          *lbreconciler.BPFOps
+		client      *k8sClient.FakeClientset
+		podTable    statedb.Table[k8sTables.LocalPod]
+		lrpTable    statedb.Table[*redirectpolicy.LocalRedirectPolicy]
+		cclrpStates statedb.Table[*redirectpolicy.ClusterwideLocalRedirectPolicyState]
 	)
-	h := testHive(lbConfig, services, endpoints, cfg.ServiceMatcherLRPs > 0, &writer, &db, &bo, &client, &podTable, &lrpTable)
+	redirectEnabled := cfg.ServiceMatcherLRPs > 0 || cfg.ClusterwideServiceMatcherLRPs > 0
+	h := testHive(lbConfig, services, endpoints, redirectEnabled, &writer, &db, &bo, &client, &podTable, &lrpTable, &cclrpStates)
 
 	if err := h.Start(log, context.TODO()); err != nil {
 		panic(err)
@@ -118,7 +145,7 @@ func RunBenchmark(cfg Config) {
 
 	var runs []run
 	reconciliationTimeout := 10 * time.Second
-	if cfg.ServiceMatcherLRPs > 0 {
+	if redirectEnabled {
 		reconciliationTimeout = 5 * time.Minute
 	}
 
@@ -130,7 +157,7 @@ func RunBenchmark(cfg Config) {
 		// Kubernetes client and is excluded from the reconciliation measurement.
 		//
 		fmt.Printf("Iteration %d: ", i)
-		if cfg.ServiceMatcherLRPs > 0 {
+		if redirectEnabled {
 			fmt.Print("setup pods ")
 			if err := createPods(context.TODO(), client, objects.pods); err != nil {
 				panic(err)
@@ -147,6 +174,15 @@ func RunBenchmark(cfg Config) {
 			}
 			if err := validateServiceMatcherLRPs(db, lrpTable, objects); err != nil {
 				panic(fmt.Sprintf("invalid Local Redirect Policy benchmark workload: %v", err))
+			}
+			if err := createCCLRPs(context.TODO(), client, objects.cclrps); err != nil {
+				panic(err)
+			}
+			if !waitForTableSize(db, cclrpStates, len(objects.cclrps), reconciliationTimeout) {
+				panic("Timeout waiting for clusterwide local redirect policies.")
+			}
+			if err := validateClusterwideServiceMatchers(db, cclrpStates, objects); err != nil {
+				panic(err)
 			}
 		}
 
@@ -165,7 +201,7 @@ func RunBenchmark(cfg Config) {
 		fmt.Print("wait ")
 		nextRevision := statedb.Revision(0)
 		reconciled := false
-		expectedRedirects := max(cfg.ServiceMatcherLRPs, 0)
+		expectedRedirects := cfg.ServiceMatcherLRPs + cfg.ClusterwideServiceMatcherLRPs
 		for waitStart := time.Now(); time.Since(waitStart) < reconciliationTimeout; time.Sleep(10 * time.Millisecond) {
 			reconciled, nextRevision = fastCheckTables(db, writer, cfg.Services, expectedRedirects, nextRevision)
 			if reconciled {
@@ -203,8 +239,11 @@ func RunBenchmark(cfg Config) {
 		for _, slice := range objects.endpointSlices {
 			endpoints <- deleteEvent(slice)
 		}
-		if cfg.ServiceMatcherLRPs > 0 {
+		if redirectEnabled {
 			if err := deleteLRPs(context.TODO(), client, objects.lrps); err != nil {
+				panic(err)
+			}
+			if err := deleteCCLRPs(context.TODO(), client, objects.cclrps); err != nil {
 				panic(err)
 			}
 			if err := deletePods(context.TODO(), client, objects.pods); err != nil {
@@ -216,7 +255,7 @@ func RunBenchmark(cfg Config) {
 		// Tables and maps should now be empty.
 		cleanedUp := false
 		for waitStart := time.Now(); time.Since(waitStart) < reconciliationTimeout; time.Sleep(10 * time.Millisecond) {
-			cleanedUp = fastCheckEmptyTablesAndState(db, writer, bo, podTable, lrpTable)
+			cleanedUp = fastCheckEmptyTablesAndState(db, writer, bo, podTable, lrpTable, cclrpStates)
 			cleanedUp = cleanedUp && bo.LBMaps.IsEmpty()
 			if cleanedUp {
 				break
@@ -385,6 +424,24 @@ func deleteLRPs(ctx context.Context, client *k8sClient.FakeClientset, lrps []*ci
 	for _, lrp := range lrps {
 		if err := client.CiliumV2().CiliumLocalRedirectPolicies(lrp.Namespace).Delete(ctx, lrp.Name, metav1.DeleteOptions{}); err != nil {
 			return fmt.Errorf("delete local redirect policy %s/%s: %w", lrp.Namespace, lrp.Name, err)
+		}
+	}
+	return nil
+}
+
+func createCCLRPs(ctx context.Context, client *k8sClient.FakeClientset, policies []*ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy) error {
+	for _, policy := range policies {
+		if _, err := client.CiliumV2alpha1().CiliumClusterwideLocalRedirectPolicies().Create(ctx, policy, metav1.CreateOptions{}); err != nil {
+			return fmt.Errorf("create clusterwide policy %s: %w", policy.Name, err)
+		}
+	}
+	return nil
+}
+
+func deleteCCLRPs(ctx context.Context, client *k8sClient.FakeClientset, policies []*ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy) error {
+	for _, policy := range policies {
+		if err := client.CiliumV2alpha1().CiliumClusterwideLocalRedirectPolicies().Delete(ctx, policy.Name, metav1.DeleteOptions{}); err != nil {
+			return fmt.Errorf("delete clusterwide policy %s: %w", policy.Name, err)
 		}
 	}
 	return nil

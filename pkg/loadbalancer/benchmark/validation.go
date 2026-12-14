@@ -1,3 +1,4 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
@@ -44,6 +45,9 @@ func validateServiceMatcherLRPs(
 
 	expectedServices := make(map[loadbalancer.ServiceName]loadbalancer.ServiceName, len(objects.lrps))
 	wantBackendPorts := []string{"53/UDP (dns)", "53/TCP (dns-tcp)"}
+	if objects.comparable {
+		wantBackendPorts = []string{"53/TCP (dns-tcp)"}
+	}
 	for _, lrp := range objects.lrps {
 		id := loadbalancer.NewServiceName(lrp.Namespace, lrp.Name)
 		matcher := lrp.Spec.RedirectFrontend.ServiceMatcher
@@ -96,7 +100,11 @@ func validateServiceMatcherLRPs(
 				return fmt.Errorf("policy %s parsed backend port %d is %s, want %s", lrp.ID, i, got, want)
 			}
 		}
-		for _, portName := range []loadbalancer.FEPortName{"dns", "dns-tcp"} {
+		portNames := []loadbalancer.FEPortName{"dns", "dns-tcp"}
+		if objects.comparable {
+			portNames = []loadbalancer.FEPortName{"dns-tcp"}
+		}
+		for _, portName := range portNames {
 			if _, found := lrp.BackendPortsByPortName[portName]; !found {
 				return fmt.Errorf("policy %s does not contain backend port %q", lrp.ID, portName)
 			}
@@ -105,10 +113,30 @@ func validateServiceMatcherLRPs(
 	return nil
 }
 
+func validateClusterwideServiceMatchers(db *statedb.DB, states statedb.Table[*redirectpolicy.ClusterwideLocalRedirectPolicyState], objects *benchmarkObjectSet) error {
+	txn := db.ReadTxn()
+	if got, want := states.NumObjects(txn), len(objects.cclrps); got != want {
+		return fmt.Errorf("incorrect clusterwide policy count, got %d, want %d", got, want)
+	}
+	expected := make(map[string]loadbalancer.ServiceName, len(objects.cclrps))
+	for _, policy := range objects.cclrps {
+		expected[policy.Name] = loadbalancer.NewServiceName(policy.Spec.ServiceMatcher.Namespace, policy.Spec.ServiceMatcher.ServiceName)
+	}
+	for state := range states.All(txn) {
+		service, ok := expected[state.Name]
+		if !ok || state.ServiceMatcher == nil || !state.ServiceMatcher.Equal(service) {
+			return fmt.Errorf("unexpected matcher in clusterwide policy %s", state.Name)
+		}
+		if state.BackendNamespace != service.Namespace() || len(state.Mappings) != 1 || state.Mappings[0].Port != 53 || state.Mappings[0].TargetPort != 53 || state.Mappings[0].Protocol != loadbalancer.TCP {
+			return fmt.Errorf("unexpected mapping in clusterwide policy %s", state.Name)
+		}
+	}
+	return nil
+}
+
 func checkTables(db *statedb.DB, writer *writer.Writer, objects *benchmarkObjectSet) error {
 	txn := db.ReadTxn()
 	var err error
-	hasServiceMatcherLRPs := len(objects.lrps) > 0
 	expectedServices := make(map[loadbalancer.ServiceName]*slim_corev1.Service, len(objects.services))
 	expectedEndpoints := make(map[loadbalancer.ServiceName]*k8s.Endpoints, len(objects.endpointSlices))
 	for _, svc := range objects.services {
@@ -120,9 +148,7 @@ func checkTables(db *statedb.DB, writer *writer.Writer, objects *benchmarkObject
 	}
 
 	expectedServiceCount := len(objects.services)
-	if hasServiceMatcherLRPs {
-		expectedServiceCount += len(objects.lrps)
-	}
+	expectedServiceCount += len(objects.lrpTargets)
 	if servicesNo := writer.Services().NumObjects(txn); servicesNo != expectedServiceCount {
 		err = errors.Join(err, fmt.Errorf("incorrect number of services, got %d, want %d", servicesNo, expectedServiceCount))
 	}
@@ -172,19 +198,24 @@ func checkTables(db *statedb.DB, writer *writer.Writer, objects *benchmarkObject
 			} else if !fe.RedirectTo.Equal(wantRedirect) {
 				err = errors.Join(err, fmt.Errorf("frontend %s redirected to %s, want %s", fe.ServiceName, fe.RedirectTo, wantRedirect))
 			}
-			if len(backends) != 1 {
-				err = errors.Join(err, fmt.Errorf("incorrect redirected backend count for frontend %s, got %d, want 1", fe.ServiceName, len(backends)))
+			wantCount := 1
+			if objects.comparable {
+				wantCount = objects.lrpBackendCounts[wantRedirect]
+			}
+			if len(backends) != wantCount {
+				err = errors.Join(err, fmt.Errorf("incorrect redirected backend count for frontend %s, got %d, want %d", fe.ServiceName, len(backends), wantCount))
 			} else {
-				wantBackendIP := objects.lrpBackendLastIP[wantRedirect]
-				backend := backends[0]
-				if !backend.ServiceName.Equal(wantRedirect) {
-					err = errors.Join(err, fmt.Errorf("frontend %s selected backend from %s, want %s", fe.ServiceName, backend.ServiceName, wantRedirect))
-				}
-				if backend.Address.Addr() != wantBackendIP || backend.Address.Port() != 53 || backend.Address.Protocol() != loadbalancer.TCP {
-					err = errors.Join(err, fmt.Errorf("frontend %s selected backend %s, want %s:53/TCP", fe.ServiceName, backend.Address, wantBackendIP))
-				}
-				if !slices.Contains(backend.PortNames, "dns-tcp") {
-					err = errors.Join(err, fmt.Errorf("frontend %s selected backend %s without port name dns-tcp", fe.ServiceName, backend.Address))
+				for _, backend := range backends {
+					if !backend.ServiceName.Equal(wantRedirect) {
+						err = errors.Join(err, fmt.Errorf("frontend %s selected backend from %s, want %s", fe.ServiceName, backend.ServiceName, wantRedirect))
+					}
+					_, expectedIP := objects.lrpBackendIPs[wantRedirect][backend.Address.Addr()]
+					if !expectedIP || (!objects.comparable && backend.Address.Addr() != objects.lrpBackendLastIP[wantRedirect]) || backend.Address.Port() != 53 || backend.Address.Protocol() != loadbalancer.TCP {
+						err = errors.Join(err, fmt.Errorf("frontend %s selected unexpected backend %s", fe.ServiceName, backend.Address))
+					}
+					if !objects.comparable && !slices.Contains(backend.PortNames, "dns-tcp") {
+						err = errors.Join(err, fmt.Errorf("frontend %s selected backend %s without port name dns-tcp", fe.ServiceName, backend.Address))
+					}
 				}
 			}
 		} else {
@@ -209,7 +240,7 @@ func checkTables(db *statedb.DB, writer *writer.Writer, objects *benchmarkObject
 				err = errors.Join(err, fmt.Errorf("unexpected backend service %s", be.ServiceName))
 			} else {
 				lrpBackendCounts[be.ServiceName]++
-				if !isExpectedLRPBackend(be, objects.lrpBackendIPs[be.ServiceName], objects.lrpBackendLastIP[be.ServiceName]) {
+				if !isExpectedLRPBackend(be, objects.lrpBackendIPs[be.ServiceName], objects.lrpBackendLastIP[be.ServiceName], objects.comparable) {
 					err = errors.Join(err, fmt.Errorf("unexpected local redirect backend %s for service %s", be.Address, be.ServiceName))
 				}
 			}
@@ -241,9 +272,12 @@ func checkTables(db *statedb.DB, writer *writer.Writer, objects *benchmarkObject
 	return err
 }
 
-func isExpectedLRPBackend(be *loadbalancer.Backend, expectedIPs map[netip.Addr]struct{}, lastBackendIP netip.Addr) bool {
+func isExpectedLRPBackend(be *loadbalancer.Backend, expectedIPs map[netip.Addr]struct{}, lastBackendIP netip.Addr, comparable bool) bool {
 	if _, found := expectedIPs[be.Address.Addr()]; !found {
 		return false
+	}
+	if comparable {
+		return be.Address.Port() == 53 && be.Address.Protocol() == loadbalancer.TCP
 	}
 
 	// Each exposed pod port produces a separate backend. Every generated pod,
@@ -289,6 +323,7 @@ func fastCheckEmptyTablesAndState(
 	bo *lbreconciler.BPFOps,
 	pods statedb.Table[k8sTables.LocalPod],
 	lrps statedb.Table[*redirectpolicy.LocalRedirectPolicy],
+	cclrps statedb.Table[*redirectpolicy.ClusterwideLocalRedirectPolicyState],
 ) bool {
 	txn := db.ReadTxn()
 	if writer.Frontends().NumObjects(txn) > 0 || writer.Backends().NumObjects(txn) > 0 || writer.Services().NumObjects(txn) > 0 {
@@ -298,6 +333,9 @@ func fastCheckEmptyTablesAndState(
 		return false
 	}
 	if lrps != nil && lrps.NumObjects(txn) > 0 {
+		return false
+	}
+	if cclrps != nil && cclrps.NumObjects(txn) > 0 {
 		return false
 	}
 	return bo.StateIsEmpty()

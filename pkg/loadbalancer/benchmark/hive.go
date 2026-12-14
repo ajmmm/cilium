@@ -55,6 +55,7 @@ func testHive(lbConfig loadbalancer.Config,
 	clientPtr **k8sClient.FakeClientset,
 	podTablePtr *statedb.Table[k8sTables.LocalPod],
 	lrpTablePtr *statedb.Table[*redirectpolicy.LocalRedirectPolicy],
+	cclrpStatesPtr *statedb.Table[*redirectpolicy.ClusterwideLocalRedirectPolicyState],
 ) *hive.Hive {
 	extConfig := loadbalancer.ExternalConfig{
 		ZoneMapper: &option.DaemonConfig{},
@@ -69,6 +70,9 @@ func testHive(lbConfig loadbalancer.Config,
 			cell.Provide(func() redirectpolicy.TestSkipLBMap { return &noopSkipLBMap{} }),
 			cell.Invoke(func(lrps statedb.Table[*redirectpolicy.LocalRedirectPolicy]) {
 				*lrpTablePtr = lrps
+			}),
+			cell.Invoke(func(states statedb.Table[*redirectpolicy.ClusterwideLocalRedirectPolicyState]) {
+				*cclrpStatesPtr = states
 			}),
 		)
 	}
@@ -120,7 +124,8 @@ func testHive(lbConfig loadbalancer.Config,
 			metrics.Cell,
 			registry.Cell,
 			lbmaps.Cell,
-			cell.Provide(reflectors.NetnsCookieSupportFunc),
+			// The benchmark uses fake SkipLB maps and does not probe the host kernel.
+			cell.Provide(func() reflectors.HaveNetNSCookieSupport { return func() bool { return true } }),
 
 			cell.Provide(
 				tables.NewNodeAddressTable,

@@ -1,10 +1,13 @@
+// This file was not reviewed by a human before submission
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
 package benchmark
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/cilium/cilium/pkg/k8s"
 	ciliumv2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
+	ciliumv2alpha1 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2alpha1"
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_discovery_v1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/discovery/v1"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
@@ -36,6 +40,8 @@ type benchmarkObjectSet struct {
 	endpointSlices   []*k8s.Endpoints
 	pods             []*slim_corev1.Pod
 	lrps             []*ciliumv2.CiliumLocalRedirectPolicy
+	cclrps           []*ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy
+	comparable       bool
 	backendCount     int
 	lrpBackendCounts map[loadbalancer.ServiceName]int
 	lrpBackendIPs    map[loadbalancer.ServiceName]map[netip.Addr]struct{}
@@ -45,23 +51,31 @@ type benchmarkObjectSet struct {
 }
 
 func generateBenchmarkObjects(logger *slog.Logger, cfg Config) *benchmarkObjectSet {
+	policyCount, backendPods, unmatchedPods, sharedNamespace := cfg.ServiceMatcherLRPs, cfg.LRPBackends, cfg.UnmatchedLRPNamespacePods, cfg.ServiceMatcherLRPSharedNamespace
+	clusterwide := cfg.ClusterwideServiceMatcherLRPs > 0
+	if clusterwide {
+		policyCount, backendPods, unmatchedPods, sharedNamespace = cfg.ClusterwideServiceMatcherLRPs, cfg.ClusterwideLRPBackends, cfg.ClusterwideUnmatchedPods, cfg.ClusterwideSharedNamespace
+	}
+	comparable := clusterwide || cfg.LRPComparable
 	objects := &benchmarkObjectSet{
+		comparable:     comparable,
 		services:       make([]*slim_corev1.Service, 0, cfg.Services),
 		endpointSlices: make([]*k8s.Endpoints, 0, cfg.Services),
 	}
-	if cfg.ServiceMatcherLRPs > 0 {
-		unmatchedNamespaces := cfg.ServiceMatcherLRPs
-		if cfg.ServiceMatcherLRPSharedNamespace {
+	if policyCount > 0 {
+		unmatchedNamespaces := policyCount
+		if sharedNamespace {
 			unmatchedNamespaces = 1
 		}
-		podCapacity := cfg.ServiceMatcherLRPs*cfg.LRPBackends + unmatchedNamespaces*cfg.UnmatchedLRPNamespacePods
+		podCapacity := policyCount*backendPods + unmatchedNamespaces*unmatchedPods
 		objects.pods = make([]*slim_corev1.Pod, 0, podCapacity)
-		objects.lrps = make([]*ciliumv2.CiliumLocalRedirectPolicy, 0, cfg.ServiceMatcherLRPs)
-		objects.lrpBackendCounts = make(map[loadbalancer.ServiceName]int, cfg.ServiceMatcherLRPs)
-		objects.lrpBackendIPs = make(map[loadbalancer.ServiceName]map[netip.Addr]struct{}, cfg.ServiceMatcherLRPs)
-		objects.lrpBackendLastIP = make(map[loadbalancer.ServiceName]netip.Addr, cfg.ServiceMatcherLRPs)
-		objects.lrpServices = make(map[loadbalancer.ServiceName]loadbalancer.ServiceName, cfg.ServiceMatcherLRPs)
-		objects.lrpTargets = make(map[loadbalancer.ServiceName]loadbalancer.ServiceName, cfg.ServiceMatcherLRPs)
+		objects.lrps = make([]*ciliumv2.CiliumLocalRedirectPolicy, 0, policyCount)
+		objects.cclrps = make([]*ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy, 0, policyCount)
+		objects.lrpBackendCounts = make(map[loadbalancer.ServiceName]int, policyCount)
+		objects.lrpBackendIPs = make(map[loadbalancer.ServiceName]map[netip.Addr]struct{}, policyCount)
+		objects.lrpBackendLastIP = make(map[loadbalancer.ServiceName]netip.Addr, policyCount)
+		objects.lrpServices = make(map[loadbalancer.ServiceName]loadbalancer.ServiceName, policyCount)
+		objects.lrpTargets = make(map[loadbalancer.ServiceName]loadbalancer.ServiceName, policyCount)
 	}
 
 	obj, err := k8sTestUtils.DecodeObject(serviceYaml)
@@ -93,7 +107,7 @@ func generateBenchmarkObjects(logger *slog.Logger, cfg Config) *benchmarkObjectS
 		tmpSvc.Spec.ClusterIPs = []string{tmpSvcIPString}
 
 		tmpSvc.Name = fmt.Sprintf("%s-%06d", svc.Name, serviceIndex)
-		if serviceIndex < cfg.ServiceMatcherLRPs && !cfg.ServiceMatcherLRPSharedNamespace {
+		if serviceIndex < policyCount && !sharedNamespace {
 			// Keep each target service and its LRP backends in a separate namespace.
 			// LRP scans every pod in its namespace before applying the endpoint
 			// selector, so distinct namespaces isolate each policy's scan.
@@ -103,11 +117,10 @@ func generateBenchmarkObjects(logger *slog.Logger, cfg Config) *benchmarkObjectS
 		tmpSvc.Spec.Selector = maps.Clone(svc.Spec.Selector)
 		selectorValue := fmt.Sprintf("%s-%06d", svc.Spec.Selector["name"], serviceIndex)
 		tmpSvc.Spec.Selector["name"] = selectorValue
-		if serviceIndex < cfg.ServiceMatcherLRPs {
-			// The embedded Service exposes HTTP, so rewrite its single port as DNS
-			// for the LRP workload. Use TCP because only the final generated pod
-			// exposes dns-tcp, forcing a full named-port scan; every pod exposes
-			// UDP/53, which would match immediately.
+		if serviceIndex < policyCount {
+			// The embedded Service exposes HTTP, so rewrite its single port as DNS.
+			// In the original LRP workload only the final pod exposes dns-tcp,
+			// forcing a full named-port scan.
 			tmpSvc.Spec.Ports[0].Name = "dns-tcp"
 			tmpSvc.Spec.Ports[0].Port = 53
 		}
@@ -118,7 +131,7 @@ func generateBenchmarkObjects(logger *slog.Logger, cfg Config) *benchmarkObjectS
 		tmpSlice.Labels = maps.Clone(slice.Labels)
 		tmpSlice.Labels["kubernetes.io/service-name"] = tmpSvc.Name
 		tmpSlice.Endpoints = make([]slim_discovery_v1.Endpoint, 0, cfg.EndpointsPerService)
-		if serviceIndex < cfg.ServiceMatcherLRPs {
+		if serviceIndex < policyCount {
 			// Kubernetes normally derives the EndpointSlice ports for the Service.
 			// The benchmark creates both independently, so mirror the rewritten
 			// Service port here.
@@ -141,46 +154,56 @@ func generateBenchmarkObjects(logger *slog.Logger, cfg Config) *benchmarkObjectS
 		parsedEndpoints := k8s.ParseEndpointSliceV1(logger, tmpSlice)
 		objects.endpointSlices = append(objects.endpointSlices, parsedEndpoints)
 		objects.backendCount += countEndpointBackends(parsedEndpoints)
-		if serviceIndex < cfg.ServiceMatcherLRPs {
-			lrp := newServiceMatcherLRP(tmpSvc.Namespace, tmpSvc.Name, selectorValue, serviceIndex)
-			objects.lrps = append(objects.lrps, lrp)
+		if serviceIndex < policyCount {
 			targetService := loadbalancer.NewServiceName(tmpSvc.Namespace, tmpSvc.Name)
-			lrpService := localRedirectServiceName(lrp.Namespace, lrp.Name)
-			backendIPs := make(map[netip.Addr]struct{}, cfg.LRPBackends)
+			var lrpService loadbalancer.ServiceName
+			if clusterwide {
+				policy := newClusterwideServiceMatcher(tmpSvc.Namespace, tmpSvc.Name, selectorValue, serviceIndex)
+				objects.cclrps = append(objects.cclrps, policy)
+				lrpService = clusterwideRedirectServiceName(policy.Name)
+			} else {
+				lrp := newServiceMatcherLRP(tmpSvc.Namespace, tmpSvc.Name, selectorValue, serviceIndex, comparable)
+				objects.lrps = append(objects.lrps, lrp)
+				lrpService = localRedirectServiceName(lrp.Namespace, lrp.Name)
+			}
+			backendIPs := make(map[netip.Addr]struct{}, backendPods)
 			backendCount := 0
-			for podIndex := range cfg.LRPBackends {
-				backendIndex := cfg.Services*cfg.EndpointsPerService + serviceIndex*cfg.LRPBackends + podIndex
+			for podIndex := range backendPods {
+				backendIndex := cfg.Services*cfg.EndpointsPerService + serviceIndex*backendPods + podIndex
 				podIP := offsetIPv4(sliceAddr, backendIndex)
-				pod := newPod(tmpSvc.Namespace, selectorValue, serviceIndex, podIndex, cfg.LRPBackends, podIP.String(), nodeTypes.GetName())
+				pod := newPod(tmpSvc.Namespace, selectorValue, serviceIndex, podIndex, backendPods, podIP.String(), nodeTypes.GetName(), comparable)
 				objects.pods = append(objects.pods, pod)
 				backendIPs[podIP] = struct{}{}
 				count := countPodBackends(pod)
+				if comparable {
+					count = 1
+				}
 				backendCount += count
 				objects.backendCount += count
 			}
 			objects.lrpBackendCounts[lrpService] = backendCount
 			objects.lrpBackendIPs[lrpService] = backendIPs
-			objects.lrpBackendLastIP[lrpService] = offsetIPv4(sliceAddr, cfg.Services*cfg.EndpointsPerService+(serviceIndex+1)*cfg.LRPBackends-1)
+			objects.lrpBackendLastIP[lrpService] = offsetIPv4(sliceAddr, cfg.Services*cfg.EndpointsPerService+(serviceIndex+1)*backendPods-1)
 			objects.lrpServices[targetService] = lrpService
 			objects.lrpTargets[lrpService] = targetService
 		}
 	}
 
-	if cfg.ServiceMatcherLRPs > 0 && cfg.UnmatchedLRPNamespacePods > 0 {
-		unmatchedNamespaces := cfg.ServiceMatcherLRPs
-		if cfg.ServiceMatcherLRPSharedNamespace {
+	if policyCount > 0 && unmatchedPods > 0 {
+		unmatchedNamespaces := policyCount
+		if sharedNamespace {
 			unmatchedNamespaces = 1
 		}
 		for namespaceIndex := range unmatchedNamespaces {
 			namespace := svc.Namespace
-			if !cfg.ServiceMatcherLRPSharedNamespace {
+			if !sharedNamespace {
 				namespace = fmt.Sprintf("%s-%06d", svc.Namespace, namespaceIndex)
 			}
-			for podIndex := range cfg.UnmatchedLRPNamespacePods {
-				podIndexInSet := namespaceIndex*cfg.UnmatchedLRPNamespacePods + podIndex
-				backendIndex := cfg.Services*cfg.EndpointsPerService + cfg.ServiceMatcherLRPs*cfg.LRPBackends + podIndexInSet
+			for podIndex := range unmatchedPods {
+				podIndexInSet := namespaceIndex*unmatchedPods + podIndex
+				backendIndex := cfg.Services*cfg.EndpointsPerService + policyCount*backendPods + podIndexInSet
 				podIP := offsetIPv4(sliceAddr, backendIndex).String()
-				pod := newPod(namespace, "unmatched", cfg.Services+namespaceIndex, podIndex, cfg.UnmatchedLRPNamespacePods, podIP, nodeTypes.GetName())
+				pod := newPod(namespace, "unmatched", cfg.Services+namespaceIndex, podIndex, unmatchedPods, podIP, nodeTypes.GetName(), comparable)
 				pod.Name = fmt.Sprintf("unmatched-%06d-%06d", namespaceIndex, podIndex)
 				objects.pods = append(objects.pods, pod)
 			}
@@ -215,16 +238,15 @@ func offsetIPv4(base netip.Addr, offset int) netip.Addr {
 	return netip.AddrFrom4([4]byte{byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)})
 }
 
-func newPod(namespace, selectorValue string, serviceIndex, podIndex, podsPerLRP int, podIP, nodeName string) *slim_corev1.Pod {
+func newPod(namespace, selectorValue string, serviceIndex, podIndex, podsPerLRP int, podIP, nodeName string, comparable bool) *slim_corev1.Pod {
 	ports := []slim_corev1.ContainerPort{{
 		Name:          "dns",
 		ContainerPort: 53,
 		Protocol:      slim_corev1.ProtocolUDP,
 	}}
-	if podIndex == podsPerLRP-1 {
-		// The matching named port is deliberately present only on the final pod.
-		// Since LocalPod is ordered by name, this exercises the full linear scan
-		// in shouldRedirectFrontend while retaining a node-local-DNS-style policy.
+	if comparable || podIndex == podsPerLRP-1 {
+		// In the original workload only the final pod has this port. Comparable
+		// workloads include it on every backend for both policy types.
 		ports = append(ports, slim_corev1.ContainerPort{
 			Name:          "dns-tcp",
 			ContainerPort: 53,
@@ -259,13 +281,18 @@ func newPod(namespace, selectorValue string, serviceIndex, podIndex, podsPerLRP 
 	}
 }
 
-func newServiceMatcherLRP(namespace, serviceName, selectorValue string, serviceIndex int) *ciliumv2.CiliumLocalRedirectPolicy {
+func newServiceMatcherLRP(namespace, serviceName, selectorValue string, serviceIndex int, comparable bool) *ciliumv2.CiliumLocalRedirectPolicy {
+	ports := []ciliumv2.PortInfo{{Name: "dns", Port: "53", Protocol: policyapi.ProtoUDP}, {Name: "dns-tcp", Port: "53", Protocol: policyapi.ProtoTCP}}
+	if comparable {
+		ports = ports[1:]
+	}
 	return &ciliumv2.CiliumLocalRedirectPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      fmt.Sprintf("%s-%06d", benchmarkLRPName, serviceIndex),
 			Namespace: namespace,
 		},
 		Spec: ciliumv2.CiliumLocalRedirectPolicySpec{
+			SkipRedirectFromBackend: comparable,
 			RedirectFrontend: ciliumv2.RedirectFrontend{
 				ServiceMatcher: &ciliumv2.ServiceInfo{
 					Name:      serviceName,
@@ -276,10 +303,7 @@ func newServiceMatcherLRP(namespace, serviceName, selectorValue string, serviceI
 				LocalEndpointSelector: slim_metav1.LabelSelector{
 					MatchLabels: map[string]string{"name": selectorValue},
 				},
-				ToPorts: []ciliumv2.PortInfo{
-					{Name: "dns", Port: "53", Protocol: policyapi.ProtoUDP},
-					{Name: "dns-tcp", Port: "53", Protocol: policyapi.ProtoTCP},
-				},
+				ToPorts: ports,
 			},
 		},
 	}
@@ -289,4 +313,21 @@ const benchmarkLRPName = "benchmark-lrp"
 
 func localRedirectServiceName(namespace, lrpName string) loadbalancer.ServiceName {
 	return loadbalancer.NewServiceName(namespace, lrpName+":local-redirect")
+}
+
+func newClusterwideServiceMatcher(namespace, serviceName, selectorValue string, serviceIndex int) *ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy {
+	return &ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("benchmark-cclrp-%06d", serviceIndex)},
+		Spec: ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicySpec{
+			ServiceMatcher:        &ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicyServiceMatcher{Namespace: namespace, ServiceName: serviceName},
+			BackendNamespace:      namespace,
+			LocalEndpointSelector: slim_metav1.LabelSelector{MatchLabels: map[string]string{"name": selectorValue}},
+			Ports:                 []ciliumv2alpha1.CiliumClusterwideLocalRedirectPolicyPort{{Port: 53, TargetPort: 53, Protocol: policyapi.ProtoTCP}},
+		},
+	}
+}
+
+func clusterwideRedirectServiceName(policyName string) loadbalancer.ServiceName {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", policyName, 53, loadbalancer.TCP)))
+	return loadbalancer.NewServiceName("cilium", "cclrp-"+hex.EncodeToString(sum[:8]))
 }
