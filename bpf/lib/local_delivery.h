@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+/* This file was not reviewed by a human before submission */
 /* Copyright Authors of Cilium */
 
 #pragma once
@@ -87,6 +88,23 @@ should_redirect_peer(struct __ctx_buff *ctx, bool from_host)
 	       (!CONFIG(enable_netkit) || ctx_get_ingress_ifindex(ctx) > 0);
 }
 
+static __always_inline bool
+should_set_ingress_done(struct __ctx_buff *ctx, __u8 direction, bool from_host,
+			 bool use_redirect_peer)
+{
+	/* We consider ingress policy enforcement as complete when running
+	 * with per-endpoint routes under netkit. Traffic egressing from a
+	 * pod, not originating from host should not have policy enforced
+	 * a second time in cil_to_container().
+	 */
+	return CONFIG(enable_endpoint_routes) &&
+	       CONFIG(enable_netkit) &&
+	       ctx_get_ingress_ifindex(ctx) == 0 &&
+	       direction == METRIC_EGRESS &&
+	       !from_host &&
+	       !use_redirect_peer;
+}
+
 static __always_inline int redirect_ep(struct __ctx_buff *ctx,
 				       int ifindex,
 				       bool use_redirect_peer,
@@ -145,6 +163,7 @@ local_delivery(struct __ctx_buff *ctx, __u32 seclabel, __u32 magic,
 	       bool from_tunnel, __u32 cluster_id)
 {
 	bool use_redirect_peer;
+	bool ingress_done;
 
 #if defined(IS_BPF_LXC) || defined(IS_BPF_HOST)
 	/*
@@ -200,9 +219,14 @@ local_delivery(struct __ctx_buff *ctx, __u32 seclabel, __u32 magic,
 		return redirect_ep(ctx, ep->ifindex, false, from_tunnel);
 	}
 
-	/* Jumps to destination pod's BPF program to enforce ingress policies. */
+	/* Enforce destination ingress policy before redirecting the packet. With
+	 * netkit and endpoint routes, the redirect can run cil_to_container() and
+	 * enforce the policy again. Mark packets already checked here so that
+	 * cil_to_container() skips the duplicate check.
+	 */
+	ingress_done = should_set_ingress_done(ctx, direction, from_host, use_redirect_peer);
 	local_delivery_fill_meta(ctx, seclabel, true, use_redirect_peer,
-				 from_host, from_tunnel, false, cluster_id);
+				 from_host, from_tunnel, ingress_done, cluster_id);
 	return tail_call_policy(ctx, ep->lxc_id);
 }
 
