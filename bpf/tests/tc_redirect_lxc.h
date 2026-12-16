@@ -208,8 +208,16 @@ ASSIGN_CONFIG(bool, enable_endpoint_routes, false)
 #define TEST_EXPECTED_SYNACK_REDIRECT_IFINDEX TEST_ENDPOINT_IFINDEX
 #endif
 
-/* TEST_EXPECTED_MARK_VALUE defines what skb mark we should expect to see. */
-#if !defined(__CONFIG_ENABLE_BPF_HOST_ROUTING) && defined(__CONFIG_ENABLE_ENDPOINT_ROUTES)
+/* TEST_EXPECTED_MARK_VALUE defines what skb mark we should expect to see.
+ *
+ * With netkit and endpoint routes, local delivery marks packets whose ingress
+ * policy was already checked before redirecting. cil_to_container() uses the
+ * mark to skip the duplicate check. Legacy routing with endpoint routes still
+ * uses the identity mark for its direct redirect path.
+ */
+#if defined(__CONFIG_ENABLE_NETKIT) && defined(__CONFIG_ENABLE_ENDPOINT_ROUTES)
+#define TEST_EXPECTED_MARK_VALUE MARK_MAGIC_INGRESS_DONE
+#elif !defined(__CONFIG_ENABLE_BPF_HOST_ROUTING) && defined(__CONFIG_ENABLE_ENDPOINT_ROUTES)
 #define TEST_EXPECTED_MARK_VALUE MARK_MAGIC_IDENTITY
 #else
 #define TEST_EXPECTED_MARK_VALUE 0
